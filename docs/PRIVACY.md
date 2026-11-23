@@ -23,7 +23,9 @@
   Fn shortcut, that audio is discarded immediately and never transcribed or stored.
 - Never pastes into password fields. Restores your clipboard after pasting (unless you copied something new meanwhile),
   and marks its temporary clipboard entry so clipboard managers skip it.
-- To confirm a paste it reads the selected text box once through Accessibility; nothing is stored or sent.
+- To confirm a paste it reads the selected text box once through Accessibility; nothing is stored or sent. If the
+  cursor isn't in a text box, it looks for the window's single text box (names and roles only) to put the cursor there.
+- If a paste can't be confirmed, the dictated text stays on the clipboard (replacing what was there) so you can paste it.
 - Its key watcher only blocks the Escape key macOS sends with 🌐 and the Escape you press to cancel; every other key
   passes through unread.
 - Its diagnostics log records permission status, counts and timings — never your words or typed keys.

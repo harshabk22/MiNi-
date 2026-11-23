@@ -12,8 +12,21 @@ public enum KeyPolicy {
         return -1
     }
 
-    /// macOS will also react to 🌐 (its own action, or Apple Dictation's 🌐 shortcut), so apps see extra pop-ups/keys.
-    public static func fnConflict(fnAction: Int, dictation: Bool) -> Bool { fnAction != 0 || dictation }
+    /// macOS still runs its own 🌐 action (emoji, input source, dictation) on every press. Apple Dictation merely being
+    /// switched on is NOT a conflict: its shortcut may not use 🌐 at all; that is detected from what actually happens.
+    public static func fnConflict(fnAction: Int) -> Bool { fnAction != 0 }
+
+    /// Apple Dictation started during this key press: its "last dictation" time changed between key down and up.
+    public static func appleDictationFired(before: Double?, after: Double?) -> Bool {
+        guard let after else { return false }
+        guard let before else { return true }
+        return after > before + 0.001
+    }
+
+    public static let rightOptionKey: Int64 = 61
+
+    /// Right ⌥ held, from a flags-changed event (device-specific bit NX_DEVICERALTKEYMASK; left ⌥ is 0x20).
+    public static func isRightOptionDown(flags: UInt64) -> Bool { flags & 0x40 != 0 }
 
     /// macOS sends an Escape by itself the instant 🌐 goes down. Apps (WhatsApp, browsers) react to it — closing a
     /// chat or dropping the text cursor — so Mini Dictate swallows that one Escape.

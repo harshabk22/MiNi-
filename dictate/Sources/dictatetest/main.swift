@@ -1,4 +1,5 @@
 import AVFoundation
+import CoreAudio
 import DictateCore
 import Foundation
 
@@ -138,12 +139,42 @@ expectTrue("rejects two dropped words in a short text", !Faithfulness.check(orig
 print("— Fn key —")
 expectTrue("missing 🌐 setting = macOS default, not 'Do Nothing'", KeyPolicy.fnAction(from: nil) == -1
            && KeyPolicy.fnAction(from: 0) == 0 && KeyPolicy.fnAction(from: NSNumber(value: 2)) == 2)
-expectTrue("conflict when 🌐 does something or Apple Dictation is on", KeyPolicy.fnConflict(fnAction: -1, dictation: false)
-           && KeyPolicy.fnConflict(fnAction: 0, dictation: true) && !KeyPolicy.fnConflict(fnAction: 0, dictation: false))
+expectTrue("🌐 conflict only when macOS still acts on 🌐 (Dictation merely being on is not one)",
+           KeyPolicy.fnConflict(fnAction: -1) && KeyPolicy.fnConflict(fnAction: 2) && !KeyPolicy.fnConflict(fnAction: 0))
+expectTrue("Apple Dictation counted only when it actually started during the press",
+           KeyPolicy.appleDictationFired(before: 816761154.69, after: 816800000.0)
+           && !KeyPolicy.appleDictationFired(before: 816761154.69, after: 816761154.69)
+           && !KeyPolicy.appleDictationFired(before: nil, after: nil) && KeyPolicy.appleDictationFired(before: nil, after: 816800000.0))
+expectTrue("right ⌥ down/up from the device flag", KeyPolicy.isRightOptionDown(flags: 0x80040) && !KeyPolicy.isRightOptionDown(flags: 0x80020)
+           && !KeyPolicy.isRightOptionDown(flags: 0))
 expectTrue("macOS's automatic Escape right after 🌐 is swallowed", KeyPolicy.isAutoEscape(code: 53, sinceFnDown: 0.05)
            && !KeyPolicy.isAutoEscape(code: 53, sinceFnDown: 0.6) && !KeyPolicy.isAutoEscape(code: 12, sinceFnDown: 0.05)
            && !KeyPolicy.isAutoEscape(code: 53, sinceFnDown: -1))
 
+print("— delivery messages —")
+expect("short empty press", Delivery.emptyNote(heldSeconds: 0.6, key: "Fn"), "Hold Fn while you speak")
+expect("long empty press", Delivery.emptyNote(heldSeconds: 2.5, key: "Fn"), "Didn't catch that")
+expect("unconfirmed paste title", Delivery.unconfirmedTitle(app: "WhatsApp"),
+       "WhatsApp didn't confirm the paste — it's on your clipboard: press ⌘V")
+print("— focus repair —")
+expectTrue("message box counts as a text box", FocusProbe.isTextBox(role: "AXTextArea", subrole: "", valueSettable: true))
+expectTrue("search fields, password fields and groups don't", !FocusProbe.isTextBox(role: "AXSearchField", subrole: "", valueSettable: true)
+           && !FocusProbe.isTextBox(role: "AXTextField", subrole: "AXSecureTextField", valueSettable: true)
+           && !FocusProbe.isTextBox(role: "AXGroup", subrole: "", valueSettable: false)
+           && !FocusProbe.isTextBox(role: "AXTextArea", subrole: "", valueSettable: false))
+print("— microphone choice —")
+let bt = AudioDevices.bluetoothTransports.first!
+expectTrue("headset input → Mac microphone", MicPolicy.useBuiltIn(defaultTransport: bt, prefer: true, builtInAvailable: true))
+expectTrue("built-in input, setting off, or no built-in mic → leave it", !MicPolicy.useBuiltIn(defaultTransport: AudioDevices.builtInTransport, prefer: true, builtInAvailable: true)
+           && !MicPolicy.useBuiltIn(defaultTransport: bt, prefer: false, builtInAvailable: true)
+           && !MicPolicy.useBuiltIn(defaultTransport: bt, prefer: true, builtInAvailable: false))
+print("   this Mac: default input \(AudioDevices.describe(AudioDevices.defaultInput)), built-in \(AudioDevices.describe(AudioDevices.builtInInput))")
+print("— names file header —")
+let oldFile = "# Mini Flow vocabulary — one word or name per line. Helps the speech model spell these right.\n# Lines starting with # are ignored.\nMini\n#my note\n"
+let upgraded = Vocabulary.upgradedHeader(oldFile)
+expectTrue("old header replaced, your lines kept", upgraded.hasPrefix(Vocabulary.header) && upgraded.hasSuffix("Mini\n#my note\n")
+           && !upgraded.contains("Mini Flow"))
+expect("current file left alone", Vocabulary.upgradedHeader(Vocabulary.header + "Rahul\n"), Vocabulary.header + "Rahul\n")
 let args = CommandLine.arguments
 // --engine dictation: run the speech tests with Apple's DictationTranscriber (in memory only, nothing saved)
 if let i = args.firstIndex(of: "--engine"), i + 1 < args.count { UserDefaults.standard.register(defaults: ["engine": args[i + 1]]) }
@@ -174,6 +205,9 @@ if args.contains("--ai") {
     if !AIFormatter.shared.isAvailable {
         print("⚠️  Apple Intelligence model not available — Mini Dictate will use rules only")
     } else {
+        AIFormatter.shared.prepare(tone: .neutral)
+        expectTrue("prepared session is used once, for the same tone only", AIFormatter.shared.takePrepared(tone: .casual) == nil
+                   && AIFormatter.shared.takePrepared(tone: .neutral) != nil && AIFormatter.shared.takePrepared(tone: .neutral) == nil)
         let r = await DictateFormatter.format("Groceries we need milk, eggs, bread, and coffee for the week", tone: .neutral)
         print("   [\(r.path)]\n\(r.text.split(separator: "\n").map { "   " + $0 }.joined(separator: "\n"))")
         expectTrue("AI result is faithful or safely fell back", r.path.hasPrefix("AI") || r.path.hasPrefix("rules"))
@@ -272,6 +306,7 @@ if args.contains("--eval") {
     func speechSet(_ label: String, _ items: [(audio: URL, spoken: String, want: String)]) async {
         var s = Score(), speechWER = 0.0, release = 0
         for it in items {
+            if useAI { AIFormatter.shared.prepare(tone: .neutral) }   // as the app does: the model loads while you speak
             guard let heard = try? await liveTranscribe(it.audio, vocab: names) else { continue }
             speechWER += Eval.wer(reference: it.spoken, hypothesis: heard.text)
             release += heard.releaseMs
@@ -344,6 +379,39 @@ if args.contains("--live") {
     await rec.cancel()
     expectTrue("cancel right after start leaves nothing running", !rec.isRunning)
     try? FileManager.default.removeItem(at: tmp)
+}
+
+// MARK: - Real microphone (opt-in: dictatetest --mic). Changes the input's sample rate between presses, the way a
+// call or another app does, and checks the app keeps hearing audio and never crashes. Restores the original rate.
+if args.contains("--mic") {
+    print("— real microphone: rate changes between presses —")
+    func defaultInput() -> AudioDeviceID { AudioDevices.defaultInput ?? 0 }
+    func rate() -> Float64 {
+        var a = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyNominalSampleRate, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var v: Float64 = 0; var n = UInt32(8); AudioObjectGetPropertyData(defaultInput(), &a, 0, nil, &n, &v); return v
+    }
+    func setRate(_ r: Float64) {
+        var a = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyNominalSampleRate, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var v = r; AudioObjectSetPropertyData(defaultInput(), &a, 0, nil, 8, &v)
+        Thread.sleep(forTimeInterval: 0.8)
+    }
+    let original = rate()
+    let other: Float64 = original == 48000 ? 44100 : 48000
+    let rec = LiveRecognizer()
+    func press(_ label: String) async {
+        do {
+            try rec.begin(vocab: [])
+            try? await Task.sleep(nanoseconds: 800_000_000)
+            let frames = rec.currentSession?.framesReceived ?? 0
+            _ = await rec.stop()
+            expectTrue("\(label): microphone audio arrives (\(frames) frames)", frames > 0)
+        } catch { expectTrue("\(label): microphone started", false, "\(error)") }
+    }
+    await press("first press at \(Int(original)) Hz")
+    setRate(other);    await press("after another app switches the mic to \(Int(other)) Hz")
+    setRate(original); await press("after it switches back to \(Int(original)) Hz")
+    setRate(original)
+    expectTrue("microphone rate restored to \(Int(original)) Hz", rate() == original)
 }
 
 print(failures == 0 ? "\nALL PASSED" : "\n\(failures) FAILED")

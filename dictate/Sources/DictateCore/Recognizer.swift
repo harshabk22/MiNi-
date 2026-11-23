@@ -1,4 +1,6 @@
 @preconcurrency import AVFoundation
+import AudioToolbox
+import ObjCGuard
 import Foundation
 import Speech
 
@@ -140,9 +142,14 @@ public final class LiveSession: @unchecked Sendable {
         try? heard.write(to: clipURL.deletingPathExtension().appendingPathExtension("heard.txt"), atomically: true, encoding: .utf8)
     }
 
+    /// Audio frames received so far (the no-audio watchdog and tests read it).
+    public var framesReceived: Int { lock.withLock { frames } }
+    private var frames = 0
+
     /// Audio in. Kept in the backlog until the speech model is ready.
     public func feed(_ buffer: AVAudioPCMBuffer) {
         try? clip?.write(from: buffer)
+        lock.withLock { frames += Int(buffer.frameLength) }
         lock.withLock {
             guard let continuation else {
                 if let copy = Self.copy(buffer) { backlog.append(copy) }   // the mic reuses its buffers
@@ -209,14 +216,16 @@ public final class LiveSession: @unchecked Sendable {
 /// Live microphone dictation. begin() when Fn goes down (the microphone starts at once, and audio is kept while the
 /// speech model loads), detach() when it comes up, then finish() or cancel() that session.
 public final class LiveRecognizer: @unchecked Sendable {
-    private let engine = AVAudioEngine()
+    private var engine: AVAudioEngine?               // a fresh one per press: it reads the microphone's CURRENT format
+    private var configObserver: NSObjectProtocol?
     private var current: LiveSession?
-    private var micStarted = false
     public var isRunning: Bool { current != nil }
     /// Called with partial text while you speak (for a live preview).
     public var onPartial: (@Sendable (String) -> Void)?
     /// Microphone loudness 0…1, about 20 times a second (for the level bars in the pop-up).
     public var onLevel: (@Sendable (Float) -> Void)?
+    /// The microphone changed while recording (headset unplugged, another app took it, sample rate changed).
+    public var onMicrophoneChanged: (@Sendable () -> Void)?
 
     public init() {}
 
@@ -225,8 +234,12 @@ public final class LiveRecognizer: @unchecked Sendable {
         if let old = detach() { Task { await old.cancel() } }
         let session = LiveSession()
         if useMicrophone {
-            if UserDefaults.standard.bool(forKey: "saveClips") { session.startClip(format: engine.inputNode.outputFormat(forBus: 0)) }
-            try startMicrophone(into: session)
+            do { try startMicrophone(into: session, preferBuiltIn: true) }
+            catch {
+                // Second chance with the plain system microphone and another fresh engine.
+                stopMicrophone()
+                try startMicrophone(into: session, preferBuiltIn: false)
+            }
         }
         current = session
         let partial = onPartial
@@ -239,6 +252,9 @@ public final class LiveRecognizer: @unchecked Sendable {
         defer { current = nil }
         return current
     }
+
+    /// The session being recorded (tests and the watchdog read its frame count).
+    public var currentSession: LiveSession? { current }
 
     /// Test hook: audio for the current session, through the same path as the microphone.
     public func feed(_ buffer: AVAudioPCMBuffer) { current?.feed(buffer) }
@@ -255,35 +271,83 @@ public final class LiveRecognizer: @unchecked Sendable {
     /// Throw away what was recorded.
     public func cancel() async { await detach()?.cancel() }
 
-    private func startMicrophone(into session: LiveSession) throws {
+    /// Restart the microphone for the current session, keeping what was already heard. The no-audio watchdog passes
+    /// false (plain system microphone as the fallback); a device change passes true (follow the headset setting).
+    public func restartMicrophone(preferBuiltIn: Bool) throws {
+        guard let session = current else { return }
+        stopMicrophone()
+        try startMicrophone(into: session, preferBuiltIn: preferBuiltIn)
+    }
+
+    /// Which microphone the last session used ("built-in", "bluetooth", "other"), for the diagnostics log.
+    public private(set) var microphone = "none"
+
+    /// Why these steps, in this order (each one fixed a crash or a silent recording seen in the field):
+    /// 1. A NEW AVAudioEngine every press. A reused engine keeps the format from when it was created; after another app,
+    ///    a call or a headset changes the microphone's sample rate, the stale format either records nothing or makes
+    ///    installTap raise "format mismatch", which aborts the app.
+    /// 2. Choose the device first, then read the format from the hardware side of the input node.
+    /// 3. installTap and start run inside an Objective-C exception guard, so a remaining mismatch is an error, not a crash.
+    private func startMicrophone(into session: LiveSession, preferBuiltIn: Bool) throws {
+        let engine = AVAudioEngine()
         let input = engine.inputNode
-        let inFormat = input.outputFormat(forBus: 0)
-        // Without microphone access (or with no input device) macOS reports a 0 Hz / 0-channel format, and
-        // installing a tap with it raises an Objective-C exception that kills the app. Refuse cleanly instead.
-        guard inFormat.sampleRate > 0, inFormat.channelCount > 0 else {
+        let system = AudioDevices.defaultInput
+        var device = system
+        let prefer = preferBuiltIn && (UserDefaults.standard.object(forKey: "preferBuiltInMic") as? Bool ?? true)
+        if prefer, let builtIn = AudioDevices.builtInInput,
+           MicPolicy.useBuiltIn(defaultTransport: system.flatMap(AudioDevices.transport), prefer: true, builtInAvailable: true),
+           var id = Optional(builtIn), let unit = input.audioUnit,
+           AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0, &id,
+                                UInt32(MemoryLayout<AudioDeviceID>.size)) == noErr {
+            device = builtIn
+        }
+        microphone = AudioDevices.describe(device)
+        let format = input.inputFormat(forBus: 0)              // what the hardware delivers right now
+        // No microphone access or no input device: macOS reports 0 Hz / 0 channels. Refuse cleanly.
+        guard format.sampleRate > 0, format.channelCount > 0 else {
             throw NSError(domain: "MiniDictate", code: 2, userInfo: [NSLocalizedDescriptionKey:
-                "No microphone input (\(Int(inFormat.sampleRate)) Hz, \(inFormat.channelCount) ch). Allow Microphone for Mini Dictate."])
+                "No microphone input (\(Int(format.sampleRate)) Hz, \(format.channelCount) ch). Allow Microphone for Mini Dictate."])
         }
-        input.removeTap(onBus: 0)
+        // One clip per dictation (a retry or a mid-dictation restart keeps writing to it).
+        if UserDefaults.standard.bool(forKey: "saveClips"), session.clipURL == nil { session.startClip(format: format) }
         let level = onLevel
-        input.installTap(onBus: 0, bufferSize: 1024, format: inFormat) { buffer, _ in
-            if let level, let ch = buffer.floatChannelData?[0], buffer.frameLength > 0 {
-                var sum: Float = 0
-                for i in 0..<Int(buffer.frameLength) { sum += ch[i] * ch[i] }
-                let rms = (sum / Float(buffer.frameLength)).squareRoot()
-                level(min(1, max(0, (20 * log10(max(rms, 1e-6)) + 50) / 40)))   // ~-50 dB…-10 dB -> 0…1
+        var tapError: NSError?
+        let installed = MDCatchException({
+            input.installTap(onBus: 0, bufferSize: 1024, format: format) { buffer, _ in
+                if let level, let ch = buffer.floatChannelData?[0], buffer.frameLength > 0 {
+                    var sum: Float = 0
+                    for i in 0..<Int(buffer.frameLength) { sum += ch[i] * ch[i] }
+                    let rms = (sum / Float(buffer.frameLength)).squareRoot()
+                    level(min(1, max(0, (20 * log10(max(rms, 1e-6)) + 50) / 40)))   // ~-50 dB…-10 dB -> 0…1
+                }
+                session.feed(buffer)
             }
-            session.feed(buffer)
+        }, &tapError)
+        guard installed else { throw tapError ?? NSError(domain: "MiniDictate", code: 3) }
+        var startError: Error?
+        var guardError: NSError?
+        let ok = MDCatchException({
+            engine.prepare()
+            do { try engine.start() } catch { startError = error }
+        }, &guardError)
+        if !ok || startError != nil {
+            _ = MDCatchException({ input.removeTap(onBus: 0) }, nil)
+            throw startError ?? guardError ?? NSError(domain: "MiniDictate", code: 4)
         }
-        engine.prepare()
-        do { try engine.start() } catch { input.removeTap(onBus: 0); throw error }
-        micStarted = true
+        self.engine = engine
+        let changed = onMicrophoneChanged
+        configObserver = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine,
+                                                                queue: nil) { _ in changed?() }
     }
 
     private func stopMicrophone() {
-        guard micStarted else { return }      // never touch the input node unless the mic was used (it can block)
-        micStarted = false
-        if engine.isRunning { engine.stop() }
-        engine.inputNode.removeTap(onBus: 0)
+        if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
+        configObserver = nil
+        guard let engine else { return }       // never touch an input node unless the mic was used (it can block)
+        self.engine = nil
+        _ = MDCatchException({
+            if engine.isRunning { engine.stop() }
+            engine.inputNode.removeTap(onBus: 0)
+        }, nil)
     }
 }

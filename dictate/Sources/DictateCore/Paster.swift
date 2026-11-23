@@ -71,8 +71,9 @@ public enum Paster {
             }
         }
 
-        // 5. Put your clipboard back — later, because web and Electron apps read it asynchronously, and only if
-        //    nobody copied something new in the meantime.
+        // 5. Confirmed: put your clipboard back — later, because web and Electron apps read it asynchronously, and only
+        //    if nobody copied something new meanwhile. Not confirmed: leave the dictation there, so ⌘V works by hand.
+        guard outcome == .verified else { return outcome }
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 1_500_000_000)
             guard pb.changeCount == ours else { return }

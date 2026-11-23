@@ -20,7 +20,8 @@ func diag(_ line: String) {
     let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/MiniDictate")
     try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     let url = dir.appendingPathComponent("diagnostics.log")
-    let entry = "\(ISO8601DateFormatter().string(from: Date())) \(line)\n"
+    let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]   // ms: event order
+    let entry = "\(f.string(from: Date())) \(line)\n"
     if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(entry.data(using: .utf8)!); try? h.close() }
     else { try? entry.write(to: url, atomically: true, encoding: .utf8) }
 }
@@ -59,7 +60,15 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var secondsLeft = 0
     var targetApp: NSRunningApplication?
     var startedAt = Date()
+    /// Key held to dictate: Fn (default) or Right ⌥, for people who keep Fn/🌐 for macOS.
+    var useRightOption: Bool { UserDefaults.standard.bool(forKey: "useRightOption") }
+    var triggerName: String { useRightOption ? "Right ⌥" : "Fn" }
     var micOpen = false
+    var micRestarts = 0               // microphone restarts in this dictation (device or rate changed)
+    var micStartMs = 0                 // how long starting the microphone held up the main thread (diagnostics)
+    var appleDictationAtPress: Double?   // Apple Dictation's last-used time when the key went down
+    var appleDictationFiredFromKey = false
+    var fnUpAt = Date.distantPast      // when the dictation key came up (to spot Escapes macOS sends on release)
     var fnFlagAt = Date.distantPast    // 🌐 down as seen by the keyboard event tap
     var swallowEscapeUp = false        // the matching key-up of an Escape we swallowed          // microphone running (from the moment Fn goes down, so the first words are kept)
 
@@ -74,11 +83,12 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         AIFormatter.shared.prewarm()
         recognizer.onPartial = { [weak self] t in DispatchQueue.main.async { self?.hud.updatePartial(t) } }
         recognizer.onLevel = { [weak self] l in DispatchQueue.main.async { self?.hud.updateLevel(l) } }
+        recognizer.onMicrophoneChanged = { [weak self] in DispatchQueue.main.async { self?.microphoneChanged() } }
         AVCaptureDevice.requestAccess(for: .audio) { _ in }
         _ = AXIsProcessTrustedWithOptions(["AXTrustedCheckOptionPrompt": true] as CFDictionary)
         if !CGPreflightListenEventAccess() { CGRequestListenEventAccess() }
         installTap()
-        fnWatcher.onChange = { [weak self] down in self?.fnChanged(down: down) }
+        fnWatcher.onChange = { [weak self] down in if self?.useRightOption == false { self?.fnChanged(down: down) } }
         let hidOK = fnWatcher.start()
         diag("start accessibility=\(AXIsProcessTrusted()) inputMonitoring=\(CGPreflightListenEventAccess()) fnWatcher=\(hidOK) fnSetting=\(FocusProbe.fnKeySystemAction) appleDictation=\(FocusProbe.appleDictationEnabled)")
         if !permissionsOK { startSetupGuide(); return }
@@ -86,7 +96,7 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             UserDefaults.standard.set(false, forKey: "justGranted")
             hud.showNote("Ready — hold Fn to talk", seconds: 3)
         }
-        if FocusProbe.fnConflict { showFnSettingCard() }
+        if FocusProbe.fnConflict && !useRightOption { showFnSettingCard() }
         enableOpenAtLoginOnce()
     }
 
@@ -118,7 +128,9 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     /// macOS also reacts to 🌐 (dictation / emoji / input source). Only you can change that setting; we explain once.
-    func showFnSettingCard() {
+    /// Shown only for a conflict that is true right now: the 🌐 setting read live, or Apple Dictation seen starting
+    /// during one of your key presses. Never because a setting merely exists.
+    func showFnSettingCard(dictationFired: Bool = false) {
         var fixes: [String] = []
         let action = FocusProbe.fnKeySystemAction
         if action != 0 {
@@ -126,9 +138,10 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 : ["", "switches input source", "opens Emoji & Symbols", "starts Apple Dictation"][min(action, 3)]
             fixes.append("Pressing 🌐 also \(what). Keyboard → “Press 🌐 key to” → Do Nothing.")
         }
-        if FocusProbe.appleDictationEnabled {
-            fixes.append("Apple Dictation is on and can start from 🌐. Keyboard → Dictation → turn it off (or pick a different Shortcut).")
+        if dictationFired {
+            fixes.append("Apple Dictation just started from this key too. Keyboard → Dictation → Shortcut → pick one without 🌐, or turn Dictation off.")
         }
+        guard !fixes.isEmpty else { return }
         hud.showSetup("macOS also uses the 🌐 key",
                       body: fixes.joined(separator: "\n"),
                       button: "Open Keyboard Settings", action: { [weak self] in
@@ -190,9 +203,9 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let header = NSMenuItem(title: "Mini Dictate", action: nil, keyEquivalent: "")
         header.attributedTitle = NSAttributedString(string: "Mini Dictate", attributes: [.font: NSFont.boldSystemFont(ofSize: 13)])
         menu.addItem(header)
-        menu.addItem(withTitle: "Hold Fn to talk · tap Fn ×3 for hands-free", action: nil, keyEquivalent: "")
+        menu.addItem(withTitle: "Hold \(triggerName) to talk · tap \(triggerName) ×3 for hands-free", action: nil, keyEquivalent: "")
         menu.addItem(withTitle: status, action: nil, keyEquivalent: "")
-        if FocusProbe.fnConflict {
+        if (FocusProbe.fnConflict || appleDictationFiredFromKey) && !useRightOption {
             add(menu, "Turn off macOS's own 🌐 action…", #selector(openKeyboardSettings))
         }
         menu.addItem(.separator())
@@ -209,6 +222,9 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(.separator())
         toggle(menu, "Smart formatting", useAI && AIFormatter.shared.isAvailable, #selector(toggleAI))
         toggle(menu, "Sounds", sounds, #selector(toggleSounds))
+        toggle(menu, "Use Right ⌥ instead of Fn", useRightOption, #selector(toggleTriggerKey))
+        toggle(menu, "Use Mac microphone with headsets", UserDefaults.standard.object(forKey: "preferBuiltInMic") as? Bool ?? true,
+               #selector(toggleBuiltInMic))
         toggle(menu, "Open at login", opensAtLogin, #selector(toggleOpenAtLogin))
         add(menu, "Names & words…", #selector(editVocab))
         add(menu, "Permissions…", #selector(openPermissions))
@@ -229,6 +245,16 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         NSPasteboard.general.clearContents(); NSPasteboard.general.setString(history[sender.tag].text, forType: .string)
     }
     @objc func toggleAI() { useAI.toggle(); UserDefaults.standard.set(useAI, forKey: "useAI") }
+    @objc func toggleTriggerKey() {
+        UserDefaults.standard.set(!useRightOption, forKey: "useRightOption")
+        if recording { cancelRecording() }            // e.g. a hands-free dictation was running
+        keyIsDown = false; pending?.cancel(); pending = nil; closeMic()
+        hud.showNote("Hold \(triggerName) to dictate", seconds: 2)
+    }
+    @objc func toggleBuiltInMic() {
+        let now = UserDefaults.standard.object(forKey: "preferBuiltInMic") as? Bool ?? true
+        UserDefaults.standard.set(!now, forKey: "preferBuiltInMic")
+    }
     @objc func toggleSounds() { sounds.toggle(); UserDefaults.standard.set(sounds, forKey: "sounds") }
     @objc func editVocab() { NSWorkspace.shared.open(Vocabulary.userFile) }
     @objc func openKeyboardSettings() { open("x-apple.systempreferences:com.apple.Keyboard-Settings.extension") }
@@ -281,11 +307,14 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if Self.fnKeys.contains(code) || event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return false }
             // macOS sends an Escape by itself the instant 🌐 goes down: keep it away from the app (WhatsApp would
             // close the chat / lose the text cursor, so the paste would land nowhere).
-            if KeyPolicy.isAutoEscape(code: code, sinceFnDown: Date().timeIntervalSince(lastFnSignal)) {
+            if !useRightOption, KeyPolicy.isAutoEscape(code: code, sinceFnDown: Date().timeIntervalSince(lastFnSignal)) {
                 diag("blocked macOS's automatic Escape after 🌐")
                 swallowEscapeUp = true; return true
             }
             if recording && code == Self.escapeKey { cancelRecording(); swallowEscapeUp = true; return true }  // Esc = cancel, ours
+            if code == Self.escapeKey, Date().timeIntervalSince(fnUpAt) < 1 {
+                diag("Escape \(Int(Date().timeIntervalSince(fnUpAt) * 1000)) ms after the key came up (passed to the app)")
+            }
             guard keyIsDown, !handsFree else { return false }
             otherKeyPressed = true                     // Fn + another key = a normal shortcut, not dictation
             if recording { cancelRecording() } else { pending?.cancel(); pending = nil; closeMic() }
@@ -294,6 +323,10 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // flagsChanged: remember when 🌐 went down as the app saw it (the hardware watcher's signal can arrive later)
         if Self.fnKeys.contains(code), event.flags.contains(.maskSecondaryFn) { lastFnSignal = Date() }
         // fallback for keyboards the hardware watcher can't see
+        if useRightOption {
+            if code == KeyPolicy.rightOptionKey { fnChanged(down: KeyPolicy.isRightOptionDown(flags: event.flags.rawValue)) }
+            return false
+        }
         guard Self.fnKeys.contains(code), !fnWatcher.isRunning else { return false }
         fnChanged(down: event.flags.contains(.maskSecondaryFn))
         return false
@@ -310,6 +343,7 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if down {
             guard !keyIsDown else { return }
             keyIsDown = true; otherKeyPressed = false; fnDownAt = Date()
+            if !useRightOption { appleDictationAtPress = FocusProbe.appleDictationLastUsed }
             if recording && handsFree {               // tap to stop hands-free
                 ignoreNextFnUp = true
                 finishRecording(); return
@@ -320,7 +354,8 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + Self.holdDelay, execute: work)
         } else {
             guard keyIsDown else { return }
-            keyIsDown = false
+            keyIsDown = false; fnUpAt = Date()
+            if !useRightOption { checkAppleDictation(before: appleDictationAtPress) }
             pending?.cancel(); pending = nil
             if ignoreNextFnUp { ignoreNextFnUp = false; return }
             if recording && !handsFree { finishRecording(); return }
@@ -356,12 +391,17 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hud.showListening(handsFree: hf)
         play("Tink")
         if hf { startCountdown() }
+        // Load the AI model while the user speaks (it is unloaded after a pause and would cost ~3.5 s at release).
+        if useAI {
+            let tone = Tone.forApp(bundleID: targetApp?.bundleIdentifier)
+            Task.detached(priority: .userInitiated) { AIFormatter.shared.prepare(tone: tone) }   // off the main thread
+        }
         if !openMic() {
             recording = false; handsFree = false; countdown?.invalidate()
             hud.showNote("Couldn't start the microphone", seconds: 3)
             return
         }
-        diag("listening started (\(hf ? "hands-free" : "hold")) · mic open \(Int(Date().timeIntervalSince(fnDownAt) * 1000)) ms after Fn")
+        diag("listening started (\(hf ? "hands-free" : "hold")) · hold confirmed \(Int(Date().timeIntervalSince(fnDownAt) * 1000)) ms after key · mic=\(recognizer.microphone) (start \(micStartMs) ms) · focus=\(FocusProbe.focused(in: targetApp).role)")
     }
 
     /// Starts the microphone right away (synchronously, so a quick release can't race it). Audio is kept while the
@@ -370,11 +410,58 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func openMic() -> Bool {
         if micOpen { return true }
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return false }
-        do { try recognizer.begin(vocab: vocab); micOpen = true; return true }
+        let t0 = Date()
+        do {
+            try recognizer.begin(vocab: vocab); micOpen = true; micRestarts = 0
+            micStartMs = Int(Date().timeIntervalSince(t0) * 1000)
+            watchMicrophone(session: recognizer.currentSession, attempt: 1)
+            return true
+        }
         catch { diag("listening failed: \(error.localizedDescription)"); return false }
     }
 
     /// Throws away whatever was heard (tap, shortcut, Esc).
+    /// Did Apple Dictation start because of this press? Checked shortly after release (it records its start time).
+    func checkAppleDictation(before: Double?) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            guard let self, !self.appleDictationFiredFromKey,
+                  KeyPolicy.appleDictationFired(before: before, after: FocusProbe.appleDictationLastUsed) else { return }
+            self.appleDictationFiredFromKey = true
+            diag("Apple Dictation started during a 🌐 press")
+            self.showFnSettingCard(dictationFired: true)
+        }
+    }
+
+    /// No-audio watchdog: if the microphone delivers nothing within 0.6 s, restart it once on the system microphone;
+    /// if it still delivers nothing, say so instead of returning an empty dictation later.
+    func watchMicrophone(session: LiveSession?, attempt: Int) {
+        guard let session else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+            guard let self, self.micOpen, self.recognizer.currentSession === session, session.framesReceived == 0 else { return }
+            if attempt == 1 {
+                diag("no audio from the microphone after 0.6 s — restarting it")
+                do { try self.recognizer.restartMicrophone(preferBuiltIn: false); self.watchMicrophone(session: session, attempt: 2) }
+                catch { diag("microphone restart failed: \(error.localizedDescription)") }
+            } else {
+                diag("still no audio from the microphone")
+                if self.recording { self.hud.showNote("No sound from the microphone — check System Settings → Sound → Input", seconds: 4) }
+            }
+        }
+    }
+
+    /// The microphone changed while listening (headset plugged/unplugged, another app changed its rate): keep the
+    /// dictation and continue on the new microphone; only if that fails, finish with what was heard.
+    func microphoneChanged() {
+        guard micOpen, let session = recognizer.currentSession else { return }
+        micRestarts += 1
+        diag("microphone changed while listening (restart \(micRestarts))")
+        if micRestarts <= 3, (try? recognizer.restartMicrophone(preferBuiltIn: true)) != nil {
+            watchMicrophone(session: session, attempt: 2)
+            return
+        }
+        if recording { finishRecording() } else { closeMic() }
+    }
+
     func closeMic() {
         guard micOpen else { return }
         micOpen = false
@@ -413,7 +500,8 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let raw = await session?.finish() ?? ""
             diag("stopped: heard \(raw.split(separator: " ").count) words")      // count only
             guard !raw.isEmpty else {
-                await MainActor.run { status = "Ready"; hud.showNote("Didn't catch that") }
+                let held = Date().timeIntervalSince(startedAt)
+                await MainActor.run { status = "Ready"; hud.showNote(Delivery.emptyNote(heldSeconds: held, key: triggerName), seconds: 2.5) }
                 return
             }
             let result = await DictateFormatter.format(raw, tone: tone, useAI: ai, vocabulary: vocab)
@@ -424,7 +512,14 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Paste only if a text box has the cursor; otherwise keep it in the card for Copy.
     @MainActor
     func deliver(_ result: FormatResult, heard: String, to app: NSRunningApplication?) async {
-        let focus = FocusProbe.focused(in: app)
+        var focus = FocusProbe.focused(in: app)
+        var repaired = false
+        // Focus on a container, not a text box (WhatsApp after clicking a chat): put the cursor in the one text box.
+        if !focus.editable, !focus.secure, !focus.knownNonText, app != nil, FocusProbe.focusSingleTextBox(in: app) {
+            try? await Task.sleep(nanoseconds: 150_000_000)
+            focus = FocusProbe.focused(in: app)
+            repaired = true
+        }
         let finderNoField = app?.bundleIdentifier == "com.apple.finder" && !focus.editable
         var pasted = false
         var pasteOutcome = "skipped"
@@ -439,7 +534,9 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             pasteOutcome = "\(outcome)"
             switch outcome {
             case .verified: pasted = true; hud.showPasted(text: result.text); play("Pop")
-            case .sent: pasted = true; hud.showPasted(text: result.text, verified: false); play("Pop")
+            case .sent:   // sent, but not confirmed: show the words, keep them on the clipboard
+                pasted = true; play("Pop")
+                hud.showText(result.text, title: Delivery.unconfirmedTitle(app: app?.localizedName ?? "The app"), seconds: 10)
             case .noPermission:
                 hud.showSetup("Not pasted — Accessibility is off",
                               body: "Switch on “Mini Dictate” in Accessibility to paste. Your text is in the menu → Recent.",
@@ -452,6 +549,6 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         history.insert(HistoryItem(text: result.text, heard: heard, path: result.path, app: app?.localizedName ?? "?", date: Date()), at: 0)
         if history.count > 30 { history.removeLast() }
         status = pasted ? "Last: pasted into \(app?.localizedName ?? "app")" : "Last: kept in pop-up"
-        diag("result: \(result.path) · app=\(app?.bundleIdentifier ?? "?") · role=\(focus.role) editable=\(focus.editable) · pasted=\(pasted) (\(pasteOutcome)) · \(String(format: "%.1f", Date().timeIntervalSince(startedAt)))s")
+        diag("result: \(result.path) · app=\(app?.bundleIdentifier ?? "?") · role=\(focus.role) editable=\(focus.editable)\(repaired ? " (cursor moved to text box)" : "") · pasted=\(pasted) (\(pasteOutcome)) · \(String(format: "%.1f", Date().timeIntervalSince(startedAt)))s")
     }
 }

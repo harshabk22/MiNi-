@@ -44,6 +44,62 @@ public enum FocusProbe {
         return Info(editable: editable, secure: secure, role: role)
     }
 
+    /// A box you can type into: text area/field (not search, not password) whose text can be changed.
+    public static func isTextBox(role: String, subrole: String, valueSettable: Bool) -> Bool {
+        guard ["AXTextArea", "AXTextField", "AXComboBox"].contains(role) else { return false }
+        if subrole == (kAXSecureTextFieldSubrole as String) || subrole == "AXSearchField" { return false }
+        return valueSettable
+    }
+
+    /// When the app's focus is on a container (WhatsApp after clicking a chat), find the one text box in it — or else
+    /// in the focused window — and put the cursor there. Returns false if there is none or more than one (no guessing).
+    /// Bounded: at most 600 elements and 0.4 s in total, so a huge or frozen window can't stall dictation.
+    public static func focusSingleTextBox(in app: NSRunningApplication?) -> Bool {
+        let pid = app?.processIdentifier ?? NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, 0.25)
+        var roots: [AXUIElement] = []
+        if let f = element(appElement, kAXFocusedUIElementAttribute) { roots.append(f) }
+        if let w = element(appElement, kAXFocusedWindowAttribute) { roots.append(w) }
+        for root in roots {
+            let boxes = textBoxes(under: root, limit: 600)
+            if boxes.count == 1 {
+                return AXUIElementSetAttributeValue(boxes[0], kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
+            }
+            if boxes.count > 1 { return false }   // several boxes: the user must pick one
+        }
+        return false
+    }
+
+    static func element(_ el: AXUIElement, _ attr: String) -> AXUIElement? {
+        var v: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(el, attr as CFString, &v) == .success, let v,
+              CFGetTypeID(v) == AXUIElementGetTypeID() else { return nil }
+        return (v as! AXUIElement)
+    }
+
+    static func textBoxes(under root: AXUIElement, limit: Int) -> [AXUIElement] {
+        var queue = [root], found: [AXUIElement] = [], seen = 0
+        let deadline = Date().addingTimeInterval(0.4)          // never hold up a paste for long
+        while !queue.isEmpty, seen < limit, Date() < deadline {
+            let el = queue.removeFirst(); seen += 1
+            AXUIElementSetMessagingTimeout(el, 0.25)          // per element: the default is 6 s per call
+            var settable: DarwinBoolean = false
+            AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable)
+            if isTextBox(role: string(el, kAXRoleAttribute) ?? "", subrole: string(el, kAXSubroleAttribute) ?? "",
+                         valueSettable: settable.boolValue) {
+                found.append(el)
+                if found.count > 1 { break }
+                continue
+            }
+            var kids: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &kids) == .success, let arr = kids as? [AXUIElement] {
+                queue.append(contentsOf: arr)
+            }
+        }
+        return found
+    }
+
     /// The text in the focused text box, if the app exposes it (used to confirm a paste really landed).
     public static func focusedValue(in app: NSRunningApplication?) -> String? {
         let pid = app?.processIdentifier ?? NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
@@ -64,7 +120,8 @@ public enum FocusProbe {
     /// macOS's own action for the Fn/🌐 key (-1 = macOS default, never changed; 0 = do nothing; 1 = input source;
     /// 2 = emoji; 3 = dictation).
     public static var fnKeySystemAction: Int {
-        KeyPolicy.fnAction(from: UserDefaults(suiteName: "com.apple.HIToolbox")?.object(forKey: "AppleFnUsageType"))
+        CFPreferencesAppSynchronize("com.apple.HIToolbox" as CFString)          // read the live value, not a cached one
+        return KeyPolicy.fnAction(from: CFPreferencesCopyAppValue("AppleFnUsageType" as CFString, "com.apple.HIToolbox" as CFString))
     }
 
     /// Apple's own Dictation is on (its shortcut is often "Press 🌐 twice", which clashes with tap ×3).
@@ -72,5 +129,15 @@ public enum FocusProbe {
         UserDefaults(suiteName: "com.apple.assistant.support")?.bool(forKey: "Dictation Enabled") ?? false
     }
 
-    public static var fnConflict: Bool { KeyPolicy.fnConflict(fnAction: fnKeySystemAction, dictation: appleDictationEnabled) }
+    public static var fnConflict: Bool { KeyPolicy.fnConflict(fnAction: fnKeySystemAction) }
+
+    /// When Apple Dictation last ran (seconds since 2001), read fresh from macOS's preferences each time.
+    public static var appleDictationLastUsed: Double? {
+        let domain = "com.apple.speech.recognition.AppleSpeechRecognition.prefs" as CFString
+        CFPreferencesAppSynchronize(domain)
+        let v = CFPreferencesCopyAppValue("DictationIMLastDictationDate" as CFString, domain)
+        if let n = v as? NSNumber { return n.doubleValue }
+        if let s = v as? String { return Double(s) }
+        return nil
+    }
 }

@@ -11,7 +11,7 @@ public final class AIFormatter: @unchecked Sendable {
         return false
     }
 
-    static func instructions(_ tone: Tone) -> String {
+    public static func instructions(_ tone: Tone) -> String {
         let style: String
         switch tone {
         case .formal: style = "It goes into an email: complete sentences; a greeting goes on its own line followed by a blank line."
@@ -70,6 +70,28 @@ public final class AIFormatter: @unchecked Sendable {
         """
     }
 
+    private let lock = NSLock()
+    private var prepared: (tone: Tone, session: LanguageModelSession)?
+
+    /// Call when a dictation starts: loads the model and reads the instructions while the user is still speaking.
+    /// macOS unloads the model after a pause, and loading it after the key is released cost 2–3.5 s; prepared, the
+    /// cleanup takes about 1 s. Each prepared session is used for one dictation only.
+    public func prepare(tone: Tone) {
+        guard tone != .code, isAvailable else { return }
+        let session = LanguageModelSession(instructions: Self.instructions(tone))
+        session.prewarm()
+        lock.withLock { prepared = (tone, session) }
+    }
+
+    /// The prepared session for this tone, handed out once (a used session keeps its conversation, so never reuse it).
+    public func takePrepared(tone: Tone) -> LanguageModelSession? {
+        lock.withLock {
+            guard let p = prepared, p.tone == tone else { return nil }
+            prepared = nil
+            return p.session
+        }
+    }
+
     /// Load the model ahead of time so the first dictation isn't slow.
     public func prewarm() {
         guard isAvailable else { return }
@@ -81,7 +103,7 @@ public final class AIFormatter: @unchecked Sendable {
         guard isAvailable else { return nil }
         return await withTaskGroup(of: String?.self) { group in
             group.addTask {
-                let session = LanguageModelSession(instructions: Self.instructions(tone))
+                let session = self.takePrepared(tone: tone) ?? LanguageModelSession(instructions: Self.instructions(tone))
                 let names = vocabulary.prefix(40).joined(separator: ", ")
                 let prompt = "<names>\(names)</names>\n<transcript>\(text)</transcript>"
                 return try? await session.respond(to: prompt, options: GenerationOptions(temperature: 0.2)).content

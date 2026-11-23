@@ -86,7 +86,7 @@ Mini Dictate opens the right Settings page and restarts by itself once you've sw
 
 **Recommended once:** macOS also reacts to the 🌐 / Fn key. In System Settings → Keyboard, set **"Press 🌐 key to" →
 Do Nothing**, and under **Dictation** turn it off or choose a shortcut without 🌐. Mini Dictate shows a reminder while
-either is still on.
+either is still on. Or keep 🌐 for macOS and use menu → **Use Right ⌥ instead of Fn**.
 
 **Starting and stopping**
 | Situation | What to do |
@@ -106,8 +106,10 @@ either is still on.
 | "at 10, no actually 11" | Keeps only "11" |
 | Small grammar slips ("he don't", "should of", "a umbrella") | Fixed, without rewording what you said |
 
-The pop-up says **Pasted** when it could check the text arrived, and **Sent · Copy if missing** in apps that don't allow
-that check (many web and chat apps). Hover over an item in menu → **Recent** to see what the speech model heard next to
+The pop-up says **Pasted** when it could check the text arrived. If the app doesn't allow that check, the pop-up shows
+the full text and leaves it on the clipboard, so ⌘V pastes it by hand. If the cursor isn't in a text box (WhatsApp after
+clicking a chat), Mini Dictate moves it into the window's one text box first. With AirPods or another Bluetooth headset
+connected, it records from the Mac's microphone, which is clearer (menu → **Use Mac microphone with headsets**). Hover over an item in menu → **Recent** to see what the speech model heard next to
 what was pasted. Names it gets wrong → menu → **Names & words…**
 
 ## Project structure

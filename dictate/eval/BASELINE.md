@@ -39,3 +39,16 @@ Notes:
 - Right after the on-device language model has run, speech WER on the same clips measured 6.7–7.6% in some runs
   (steady 3.0% otherwise). Not yet explained.
 - The language model adds about 0.7–1.2 s when it runs; short, clean sentences skip it.
+
+## Language-model cleanup latency (2026-11-23)
+
+macOS unloads the on-device language model after a pause, so a cleanup that started at key release first had to load
+it. The model is now loaded when dictation starts, while you speak.
+
+| release → text, 25-word ramble (fresh process each run) | run 1 | run 2 | run 3 |
+|---|---|---|---|
+| before (model loaded at release) | 3417 ms | 2898 ms | 2242 ms |
+| after (model prepared while speaking) | 840 ms | 1019 ms | 1074 ms |
+
+Same output in both cases. Speech WER unchanged (3.0%). One synthetic clip ("Remind the team…", voice Tara) is
+misheard in about 1 of 4 runs whether or not the model is prepared; the test feeds audio 5× faster than real time.

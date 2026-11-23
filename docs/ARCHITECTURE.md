@@ -42,6 +42,10 @@ Fn (hardware HID watcher) ─► mic ─► Apple SpeechAnalyzer (on-device, + y
 - Menu-bar only (`LSUIElement`). Opens at login via `SMAppService`. Opening it again while it runs shows a "running" note.
 - Pastes wherever the cursor is, except password fields and clearly non-text spots; "Pasted · Copy" fallback.
 - macOS's automatic Escape on 🌐 is ignored; Fn + another key stays a normal shortcut.
+- Each press uses a fresh audio engine that reads the microphone's current format (a reused engine crashed or recorded
+  silence after a call, another app or a headset changed the microphone's sample rate). Apple's audio exceptions are
+  caught by a small Objective-C guard instead of ending the app. If no audio arrives within 0.6 s the microphone is
+  restarted once; if the device changes mid-dictation, recording continues on the new device.
 - The microphone opens the moment Fn goes down and its audio is kept while the speech model loads, so the first words
   aren't lost; a tap or Fn + another key throws that audio away. Each press is its own session, so a quick release
   can't leave the microphone running.

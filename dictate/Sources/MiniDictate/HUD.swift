@@ -105,13 +105,13 @@ final class DictateHUD: NSObject {
     }
 
     /// Not pasted (no text box, or a password field): show the text with Copy.
-    func showText(_ text: String, title: String) {
+    func showText(_ text: String, title: String, seconds: Double = 20) {
         hideTimer?.invalidate()
         currentText = text
         primary = nil
         layoutCard(title: title, text: text, button: "Copy", second: nil)
         show()
-        scheduleHide(after: 20)
+        scheduleHide(after: seconds)
     }
 
     /// A short note in the pill (cancelled, nothing heard…).

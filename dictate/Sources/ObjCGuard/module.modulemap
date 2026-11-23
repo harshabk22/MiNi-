@@ -1,0 +1,4 @@
+module ObjCGuard {
+    header "ObjCGuard.h"
+    export *
+}

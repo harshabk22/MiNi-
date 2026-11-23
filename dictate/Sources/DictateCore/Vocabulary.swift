@@ -20,14 +20,30 @@ public enum Vocabulary {
         return URL(fileURLWithPath: path).appendingPathComponent("memory.db")
     }
 
+    public static let header = """
+    # Mini Dictate — Names & words
+    # One name or word per line: your own name, people you message, places, products, words it gets wrong.
+    # Example:  Harsha   Rahul   Bengaluru   Kubernetes
+    # These help the speech model spell them right. Sentences or instructions here have no effect.
+    # Lines starting with # are ignored.
+
+    """
+
     public static func ensureUserFile() {
-        guard !FileManager.default.fileExists(atPath: userFile.path) else { return }
-        let starter = """
-        # Mini Dictate vocabulary — one word or name per line. Helps the speech model spell these right.
-        # Lines starting with # are ignored.
-        Mini
-        """
-        try? starter.write(to: userFile, atomically: true, encoding: .utf8)
+        guard let text = try? String(contentsOf: userFile, encoding: .utf8) else {
+            try? (header + "Mini\n").write(to: userFile, atomically: true, encoding: .utf8)
+            return
+        }
+        let upgraded = upgradedHeader(text)
+        if upgraded != text { try? upgraded.write(to: userFile, atomically: true, encoding: .utf8) }
+    }
+
+    /// Replaces the old two-line header (from earlier versions) with the current one; every other line is kept.
+    public static func upgradedHeader(_ text: String) -> String {
+        guard text.hasPrefix("# Mini Flow vocabulary") || text.hasPrefix("# Mini Dictate vocabulary") else { return text }
+        var lines = text.components(separatedBy: "\n")
+        lines.removeFirst(min(2, lines.count))
+        return header + lines.joined(separator: "\n")
     }
 
     public static func load() -> [String] {
