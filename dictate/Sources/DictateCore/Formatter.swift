@@ -48,7 +48,7 @@ public enum Rules {
     public static func spokenCommands(_ s: String) -> String {
         var t = sub(s, ",?\\s*\\bnew paragraph\\b[,.]?\\s*", "\n\n")
         t = sub(t, ",?\\s*\\b(new line|next line)\\b[,.]?\\s*", "\n")
-        t = sub(t, ",?\\s*\(notCommand)\\b(bullet point|bullet)\\b[,.:]?\\s*", "\n• ")
+        t = sub(t, ",?\\s*\(notCommand)\\b(bullet point|bullet(?!s))\\b[,.:]?\\s*", "\n• ")
         // "period" is only punctuation at the end, before a line break or before a new capitalised sentence
         t = sub(t, "\\s*\(notCommand)\\b(full stop|period)\\b[.]?(?=\\s*$|\\s*\\n|\\s+(?-i:[A-Z]))", ".")
         t = sub(t, "\\s+\(notCommand)\\bcomma\\b(?!-)", ",")
@@ -158,14 +158,40 @@ public enum Rules {
         return looseList || runOn || correction || listCues || spokenNumber || unpunctuated || bareList || words > 45
     }
 
+    /// Apply exact phrase replacements (`wrong -> right`) case-insensitively on word boundaries.
+    public static func applyReplacements(_ s: String, replacements: [Vocabulary.Replacement]) -> String {
+        guard !replacements.isEmpty else { return s }
+        var t = s
+        for r in replacements {
+            let escaped = NSRegularExpression.escapedPattern(for: r.wrong)
+            let safeTarget = NSRegularExpression.escapedTemplate(for: r.right)
+            t = sub(t, "\\b\(escaped)\\b", safeTarget)
+        }
+        return t
+    }
+
+    /// Expand a voice snippet only when the entire utterance matches its trigger phrase.
+    public static func matchSnippet(_ s: String, snippets: [Vocabulary.Snippet]) -> String? {
+        guard !snippets.isEmpty else { return nil }
+        let normalized = s.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".?!,")))
+        for sn in snippets where sn.trigger.caseInsensitiveCompare(normalized) == .orderedSame {
+            return sn.body
+        }
+        return nil
+    }
+
     /// Everything that is certain and fast. Returns nil for the list part if no explicit ordinal list was spoken.
-    public static func apply(_ raw: String, tone: Tone) -> String {
+    public static func apply(_ raw: String, tone: Tone,
+                             replacements: [Vocabulary.Replacement] = [],
+                             snippets: [Vocabulary.Snippet] = []) -> String {
         var t = removeFillers(raw)
-        if tone == .code { return t }
+        if let expanded = matchSnippet(t, snippets: snippets) { return expanded }
+        if tone == .code { return applyReplacements(t, replacements: replacements) }
         t = selfCorrections(t)
         t = grammar(t)
         t = spokenCommands(t)
         if let list = ordinalList(t) { t = list }
+        t = applyReplacements(t, replacements: replacements)
         return capitalizeSentences(t.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 }

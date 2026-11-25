@@ -1,8 +1,26 @@
 import Foundation
 import SQLite3
 
-/// Words the speech model should expect: your own list + names from Mini's memory. Helps with names like "Rahul".
+/// Words the speech model should expect: your own list + names from Mini's memory, plus optional exact replacements
+/// (`wrong -> right`) and voice snippets (`snippet: trigger -> text`).
 public enum Vocabulary {
+    public struct Replacement: Equatable, Sendable {
+        public let wrong: String
+        public let right: String
+        public init(wrong: String, right: String) { self.wrong = wrong; self.right = right }
+    }
+
+    public struct Snippet: Equatable, Sendable {
+        public let trigger: String
+        public let body: String
+        public init(trigger: String, body: String) { self.trigger = trigger; self.body = body }
+    }
+
+    public struct RulesSet: Sendable {
+        public let words: [String]
+        public let replacements: [Replacement]
+        public let snippets: [Snippet]
+    }
     public static let home = FileManager.default.homeDirectoryForCurrentUser
     public static let folder: URL = {
         let f = home.appendingPathComponent("Library/Application Support/MiniDictate")
@@ -24,7 +42,8 @@ public enum Vocabulary {
     # Mini Dictate — Names & words
     # One name or word per line: your own name, people you message, places, products, words it gets wrong.
     # Example:  Harsha   Rahul   Bengaluru   Kubernetes
-    # These help the speech model spell them right. Sentences or instructions here have no effect.
+    # Exact replacements:  wisfer flow -> Wispr Flow   (or →)
+    # Voice snippets:      snippet: my calendly -> https://cal.example/you
     # Lines starting with # are ignored.
 
     """
@@ -46,15 +65,47 @@ public enum Vocabulary {
         return header + lines.joined(separator: "\n")
     }
 
-    public static func load() -> [String] {
+    /// Parse user lines into speech-hint words, exact `wrong -> right` replacements, and `snippet: trigger -> body`.
+    public static func parseUserLines(_ text: String) -> RulesSet {
         var words: [String] = []
-        if let text = try? String(contentsOf: userFile, encoding: .utf8) {
-            words += text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
-                .filter { !$0.isEmpty && !$0.hasPrefix("#") }
+        var replacements: [Replacement] = []
+        var snippets: [Snippet] = []
+        for rawLine in text.split(separator: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard !line.isEmpty, !line.hasPrefix("#") else { continue }
+            if let arrow = line.range(of: "->") ?? line.range(of: "→") {
+                let left = String(line[..<arrow.lowerBound]).trimmingCharacters(in: .whitespaces)
+                let right = String(line[arrow.upperBound...]).trimmingCharacters(in: .whitespaces)
+                guard !left.isEmpty, !right.isEmpty else { continue }
+                if left.lowercased().hasPrefix("snippet:") {
+                    let trigger = String(left.dropFirst("snippet:".count)).trimmingCharacters(in: .whitespaces)
+                    if !trigger.isEmpty { snippets.append(Snippet(trigger: trigger, body: right)) }
+                } else {
+                    replacements.append(Replacement(wrong: left, right: right))
+                }
+            } else {
+                words.append(line)
+            }
         }
-        words += namesFromMiniMemory()
+        return RulesSet(words: words, replacements: replacements, snippets: snippets)
+    }
+
+    public static func loadRules() -> RulesSet {
+        let userText = (try? String(contentsOf: userFile, encoding: .utf8)) ?? ""
+        let parsed = parseUserLines(userText)
+        let combined = parsed.words + namesFromMiniMemory()
         var seen = Set<String>()
-        return words.filter { seen.insert($0.lowercased()).inserted }.prefix(100).map { $0 }
+        let words = combined.filter { seen.insert($0.lowercased()).inserted }.prefix(100).map { $0 }
+        return RulesSet(words: words, replacements: parsed.replacements, snippets: parsed.snippets)
+    }
+
+    public static func load() -> [String] { loadRules().words }
+
+    /// Filter out calendar words and ordinary lowercase English words so LLM spelling hints never hijack greetings.
+    public static func spellingHints(from words: [String]) -> [String] {
+        words.filter { w in
+            w.count >= 3 && !calendarWords.contains(w.lowercased()) && !NameFixer.englishWords.contains(w.lowercased())
+        }
     }
 
     static let calendarWords: Set<String> = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday",

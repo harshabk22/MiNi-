@@ -39,6 +39,29 @@ expectTrue("vocabulary loads (your list + names from Mini's memory)", v.contains
 expectTrue("weekdays/months/ordinary words are not names", !Vocabulary.isLikelyName("Monday") && !Vocabulary.isLikelyName("January")
            && !Vocabulary.isLikelyName("Likes") && !Vocabulary.isLikelyName("Works"))
 expectTrue("real names are names", Vocabulary.isLikelyName("Rahul") && Vocabulary.isLikelyName("Priya"))
+let parsedRules = Vocabulary.parseUserLines("""
+# comment
+Rahul
+wisfer flow -> Wispr Flow
+blood points → bullet points
+snippet: my calendly -> https://cal.example/rahul
+""")
+expectTrue("parses words, replacements and snippets",
+           parsedRules.words == ["Rahul"]
+           && parsedRules.replacements == [Vocabulary.Replacement(wrong: "wisfer flow", right: "Wispr Flow"),
+                                           Vocabulary.Replacement(wrong: "blood points", right: "bullet points")]
+           && parsedRules.snippets == [Vocabulary.Snippet(trigger: "my calendly", body: "https://cal.example/rahul")])
+expect("applies exact phrase replacement",
+       Rules.apply("check wisfer flow using blood points.", tone: .neutral, replacements: parsedRules.replacements, snippets: parsedRules.snippets),
+       "Check Wispr Flow using bullet points.")
+expect("expands snippet only on full utterance",
+       Rules.apply("My calendly.", tone: .neutral, replacements: parsedRules.replacements, snippets: parsedRules.snippets),
+       "https://cal.example/rahul")
+expect("ignores snippet mid-sentence",
+       Rules.apply("send my calendly link please", tone: .neutral, replacements: parsedRules.replacements, snippets: parsedRules.snippets),
+       "Send my calendly link please")
+expectTrue("spelling hints keep proper names and drop calendar/ordinary words",
+           Vocabulary.spellingHints(from: ["Rahul", "Monday", "hello", "Wispr"]) == ["Rahul", "Wispr"])
 
 print("— rules —")
 expect("fillers removed", Rules.apply("um so I think uh we should go", tone: .neutral), "So I think we should go")
