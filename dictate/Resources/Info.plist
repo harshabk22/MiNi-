@@ -13,5 +13,6 @@
     <key>LSUIElement</key><true/>
     <key>NSMicrophoneUsageDescription</key><string>Mini Dictate listens only while you hold the dictation key, and turns your speech into text on this Mac.</string>
     <key>NSSpeechRecognitionUsageDescription</key><string>Mini Dictate uses Apple's on-device speech recognition. Nothing leaves your Mac.</string>
+    <key>NSAudioCaptureUsageDescription</key><string>Mini Dictate captures call audio only while you record local meeting notes on this Mac.</string>
 </dict>
 </plist>

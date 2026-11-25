@@ -282,6 +282,36 @@ let upgraded = Vocabulary.upgradedHeader(oldFile)
 expectTrue("old header replaced, your lines kept", upgraded.hasPrefix(Vocabulary.header) && upgraded.hasSuffix("Mini\n#my note\n")
            && !upgraded.contains("Mini Flow"))
 expect("current file left alone", Vocabulary.upgradedHeader(Vocabulary.header + "Rahul\n"), Vocabulary.header + "Rahul\n")
+print("— meeting recorder helpers —")
+let srcFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: 2, interleaved: false)!
+let srcBuf = AVAudioPCMBuffer(pcmFormat: srcFmt, frameCapacity: 4800)!
+srcBuf.frameLength = 4800
+for i in 0..<4800 {
+    let sample = sinf(Float(i) * 0.05) * 0.4
+    srcBuf.floatChannelData?[0][i] = sample
+    srcBuf.floatChannelData?[1][i] = sample
+}
+let conv1 = MeetingRecorder.convertTo16kMono(srcBuf, using: nil)
+let conv2 = MeetingRecorder.convertTo16kMono(srcBuf, using: conv1.1)
+expectTrue("converts 48k stereo buffers cleanly to 16k mono Float32 with converter continuity",
+           conv1.0 != nil && conv2.0 != nil
+           && conv1.0!.format.sampleRate == 16000 && conv1.0!.format.channelCount == 1
+           && conv1.0!.frameLength > 1200 && conv2.0!.frameLength >= 1550
+           && MeetingRecorder.peakAmplitude(conv2.0!) > 0.1)
+let muted = MeetingRecorder.zeroedBuffer(matching: conv1.0!)
+expectTrue("zeroedBuffer preserves aligned frame count with zero amplitude",
+           muted != nil && muted!.frameLength == conv1.0!.frameLength && MeetingRecorder.peakAmplitude(muted!) == 0)
+expectTrue("detects sustained digital silence only when output is active and all zeros",
+           MeetingRecorder.isSustainedDigitalSilence(peaks: Array(repeating: 0, count: 60), activeOutput: true)
+           && !MeetingRecorder.isSustainedDigitalSilence(peaks: Array(repeating: 0, count: 60), activeOutput: false)
+           && !MeetingRecorder.isSustainedDigitalSilence(peaks: Array(repeating: 0, count: 59) + [0.01], activeOutput: true))
+let aggDesc = MeetingRecorder.aggregateDeviceDescription(tapUUID: "TEST-TAP-UUID", uid: "TEST-AGG-UUID")
+expectTrue("aggregate device description wires private tap with auto-start",
+           (aggDesc[kAudioAggregateDeviceTapAutoStartKey] as? Bool) == true
+           && (aggDesc[kAudioAggregateDeviceIsPrivateKey] as? Bool) == true
+           && !(aggDesc[kAudioAggregateDeviceTapListKey] as? [[String: Any]] ?? []).isEmpty)
+let plistText = (try? String(contentsOf: URL(fileURLWithPath: "/Users/harshavardhanbk/Documents/Mini/dictate/Resources/Info.plist"), encoding: .utf8)) ?? ""
+expectTrue("Info.plist declares NSAudioCaptureUsageDescription", plistText.contains("NSAudioCaptureUsageDescription"))
 let args = CommandLine.arguments
 // --engine dictation: run the speech tests with Apple's DictationTranscriber (in memory only, nothing saved)
 if let i = args.firstIndex(of: "--engine"), i + 1 < args.count { UserDefaults.standard.register(defaults: ["engine": args[i + 1]]) }
