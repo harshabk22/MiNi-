@@ -18,6 +18,12 @@ public enum Tone: String, Sendable {
     }
 }
 
+/// How aggressively the language model should clean up spoken text.
+public enum FormatStyle: String, Sendable {
+    case literal   // light touch: keep speaker's exact wording and order
+    case polish    // clear, natural, grammatical rewrite preserving facts, numbers, names, and negations
+}
+
 public struct FormatResult: Sendable {
     public let text: String
     public let path: String          // how it was produced, for the history menu and tests
@@ -137,10 +143,12 @@ public enum Rules {
     }
 
     /// Signals that only a language model can format well: loose lists, run-on sentences, self-corrections the rules
-    /// leave alone, spoken numbers, long text. Clean short sentences skip the AI (it costs ~1–3 s).
-    public static func needsAI(_ s: String, tone: Tone) -> Bool {
+    /// leave alone, spoken numbers, long text. Clean short sentences skip the AI (it costs ~1–3 s) in literal mode;
+    /// polish mode runs on any 4+ word non-code utterance to fix grammar and phrasing.
+    public static func needsAI(_ s: String, tone: Tone, style: FormatStyle = .literal) -> Bool {
         if tone == .code { return false }
         let words = s.split(whereSeparator: { $0 == " " || $0 == "\n" }).count
+        if style == .polish { return words >= 4 }
         if words >= 3 && hasGrammarSlip(s) { return true }
         if words < 8 { return false }
         let looseList = has(s, ",[^,]+,[^,]+,?\\s+and\\b") || has(s, "\\b(three|four|five|\\d+) (things|items|points|steps|tasks)\\b")
@@ -253,16 +261,23 @@ public enum Faithfulness {
             .filter { $0 != "i" && !$0.hasPrefix("i'") })
     }
 
+    static func numbers(_ s: String) -> Set<String> {
+        Set(Eval.words(s.replacingOccurrences(of: "(?m)^\\s*\\d+\\.\\s+", with: "", options: .regularExpression))
+            .filter { $0.first?.isNumber == true })
+    }
+
+    static func wordCount(_ s: String) -> Int {
+        Eval.words(s.replacingOccurrences(of: "(?m)^\\s*(?:\\d+\\.|[-•*])\\s+", with: "", options: .regularExpression)).count
+    }
+
     /// Hard rules no rewrite may break: same numbers, same names, same number of negations ("not", "don't"…).
     static func sameMeaning(_ original: String, _ formatted: String) -> Bool {
-        let num = { (s: String) in Set(Eval.words(s.replacingOccurrences(of: "(?m)^\\s*\\d+\\.\\s+", with: "", options: .regularExpression))
-            .filter { $0.first?.isNumber == true }) }
-        guard num(original) == num(formatted) else { return false }
+        guard numbers(original) == numbers(formatted) else { return false }
         // Nothing invented: at most 1 extra word (10% for long text) counting every word, even "we", "need", "to",
         // which the word check ignores. Covers "you're" -> "you are"; blocks "so bring" -> "we need to bring".
-        let strip = { (s: String) in Eval.words(s.replacingOccurrences(of: "(?m)^\\s*(?:\\d+\\.|[-•*])\\s+", with: "", options: .regularExpression)).count }
-        let grown = strip(formatted) - strip(original)
-        guard Double(grown) <= max(1, Double(strip(original)) * 0.10) else { return false }
+        let origCount = wordCount(original)
+        let grown = wordCount(formatted) - origCount
+        guard Double(grown) <= max(1, Double(origCount) * 0.10) else { return false }
         let out = Set(Eval.words(formatted))
         guard names(original).allSatisfy({ out.contains($0) }) else { return false }
         return negationCount(original) == negationCount(formatted)
@@ -282,5 +297,39 @@ public enum Faithfulness {
             && missing.allSatisfy { m in extra.contains { NameFixer.similarity(m, $0) >= 0.5 } }
             && extra.allSatisfy { e in missing.contains { NameFixer.similarity(e, $0) >= 0.5 } }
         return (swaps, kept, added)
+    }
+}
+
+/// Semantic safety check for Clear Rewrite (polish) mode: allows natural rewording while blocking changed numbers,
+/// dropped proper names, flipped negations, chatty LLM prefixes, or large length drift.
+public enum FactGuard {
+    static let chatPrefixes = ["here is", "here's the", "sure,", "certainly,", "i can't", "i cannot", "sorry, i can't"]
+
+    public static func check(original: String, rewritten: String) -> (ok: Bool, reason: String) {
+        let trimmed = rewritten.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return (false, "empty") }
+        let origTrimmed = original.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lowOut = trimmed.lowercased(), lowIn = origTrimmed.lowercased()
+        if chatPrefixes.contains(where: { lowOut.hasPrefix($0) && !lowIn.hasPrefix($0) }) {
+            return (false, "chat prefix")
+        }
+        let meant = Faithfulness.intended(original)
+        guard Faithfulness.numbers(original) == Faithfulness.numbers(rewritten)
+           || Faithfulness.numbers(meant) == Faithfulness.numbers(rewritten) else {
+            return (false, "number changed")
+        }
+        guard Faithfulness.negationCount(original) == Faithfulness.negationCount(rewritten)
+           || Faithfulness.negationCount(meant) == Faithfulness.negationCount(rewritten) else {
+            return (false, "negation changed")
+        }
+        let outWords = Set(Eval.words(rewritten))
+        let requiredNames = Faithfulness.names(meant).filter { !NameFixer.englishWords.contains($0) }
+        guard requiredNames.allSatisfy({ outWords.contains($0) }) else {
+            return (false, "name dropped")
+        }
+        let o = Faithfulness.wordCount(meant), r = Faithfulness.wordCount(rewritten)
+        guard r >= max(1, Int(Double(o) * 0.5)) else { return (false, "too short") }
+        guard r <= max(o + 8, Int(Double(o) * 1.6)) else { return (false, "too long") }
+        return (true, "ok")
     }
 }

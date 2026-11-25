@@ -1,6 +1,19 @@
 import AppKit
 import ApplicationServices
 
+/// Non-sensitive context near the cursor (window title + up to 200 chars before the caret), never persisted or logged.
+public struct CursorContext: Equatable, Sendable {
+    public let appName: String
+    public let windowTitle: String?
+    public let beforeCursor: String?
+
+    public init(appName: String, windowTitle: String? = nil, beforeCursor: String? = nil) {
+        self.appName = appName
+        self.windowTitle = windowTitle
+        self.beforeCursor = beforeCursor
+    }
+}
+
 /// Is there a text cursor (an editable text field) in the app right now? Uses the Accessibility API, read-only.
 public enum FocusProbe {
     public struct Info: Sendable {

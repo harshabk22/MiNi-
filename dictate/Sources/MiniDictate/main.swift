@@ -42,7 +42,11 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     let fnWatcher = FnKeyWatcher()
     var tap: CFMachPort?
     var vocab: [String] = []
+    var replacements: [Vocabulary.Replacement] = []
+    var snippets: [Vocabulary.Snippet] = []
     var useAI = UserDefaults.standard.object(forKey: "useAI") as? Bool ?? true
+    var cleanRewrite = UserDefaults.standard.object(forKey: "cleanRewrite") as? Bool ?? true
+    var formatStyle: DictateCore.FormatStyle { cleanRewrite ? .polish : .literal }
     var sounds = UserDefaults.standard.bool(forKey: "sounds")
     var history: [HistoryItem] = []
     var status = "Ready"
@@ -82,7 +86,7 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         refreshIcon()
         let menu = NSMenu(); menu.delegate = self; statusItem.menu = menu
         Vocabulary.ensureUserFile()
-        vocab = Vocabulary.load()
+        reloadVocab()
         AIFormatter.shared.prewarm()
         recognizer.onPartial = { [weak self] t in DispatchQueue.main.async { self?.hud.updatePartial(t) } }
         recognizer.onLevel = { [weak self] l in DispatchQueue.main.async { self?.hud.updateLevel(l) } }
@@ -232,6 +236,9 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         recent.submenu = sub; menu.addItem(recent)
         menu.addItem(.separator())
         toggle(menu, "Smart formatting", useAI && AIFormatter.shared.isAvailable, #selector(toggleAI))
+        if useAI && AIFormatter.shared.isAvailable {
+            toggle(menu, "Clean rewrite (humanize)", cleanRewrite, #selector(toggleCleanRewrite))
+        }
         toggle(menu, "Sounds", sounds, #selector(toggleSounds))
         toggle(menu, "Use Right ⌥ instead of Fn", useRightOption, #selector(toggleTriggerKey))
         toggle(menu, "Use Mac microphone with headsets", UserDefaults.standard.object(forKey: "preferBuiltInMic") as? Bool ?? true,
@@ -256,6 +263,11 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         NSPasteboard.general.clearContents(); NSPasteboard.general.setString(history[sender.tag].text, forType: .string)
     }
     @objc func toggleAI() { useAI.toggle(); UserDefaults.standard.set(useAI, forKey: "useAI") }
+    @objc func toggleCleanRewrite() { cleanRewrite.toggle(); UserDefaults.standard.set(cleanRewrite, forKey: "cleanRewrite") }
+    func reloadVocab() {
+        let rules = Vocabulary.loadRules()
+        vocab = rules.words; replacements = rules.replacements; snippets = rules.snippets
+    }
     @objc func toggleTriggerKey() {
         UserDefaults.standard.set(!useRightOption, forKey: "useRightOption")
         if recording { cancelRecording() }            // e.g. a hands-free dictation was running
@@ -371,9 +383,9 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             pendingFocusElement = nil
             Task.detached(priority: .userInitiated) { [weak self] in
                 let el = FocusProbe.captureEditableElement(in: appAtPress)
-                await MainActor.run {
-                    guard let self, self.pressSeq == seq else { return }
-                    self.pendingFocusElement = el
+                DispatchQueue.main.async {
+                    guard let me = self, me.pressSeq == seq else { return }
+                    me.pendingFocusElement = el
                 }
             }
             openMic()                                 // starts off the main thread; thrown away if this is a tap or shortcut
@@ -420,10 +432,12 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         hud.showListening(handsFree: hf)
         play("Tink")
         if hf { startCountdown() }
+        reloadVocab()
         // Load the AI model while the user speaks (it is unloaded after a pause and would cost ~3.5 s at release).
         if useAI {
             let tone = Tone.forApp(bundleID: targetApp?.bundleIdentifier)
-            Task.detached(priority: .userInitiated) { AIFormatter.shared.prepare(tone: tone) }   // off the main thread
+            let style = formatStyle, v = vocab
+            Task.detached(priority: .userInitiated) { AIFormatter.shared.prepare(tone: tone, style: style, vocabulary: v) }
         }
         if !openMic() {
             recording = false; handsFree = false; countdown?.invalidate()
@@ -522,18 +536,21 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         let app = targetApp
         let savedFocus = savedFocusElement
         let tone = Tone.forApp(bundleID: app?.bundleIdentifier)
-        let ai = useAI, vocab = self.vocab
+        let ai = useAI, style = formatStyle, vocab = self.vocab
+        let reps = self.replacements, snips = self.snippets
         micOpen = false
         let session = recognizer.detach()          // stops the mic now; the next press gets a fresh session
         Task {
-            let raw = await session?.finish() ?? ""
+            let heardRes = await session?.finishWithAlternatives() ?? ("", [])
+            let raw = heardRes.0
             diag("stopped: heard \(raw.split(separator: " ").count) words")      // count only
             guard !raw.isEmpty else {
                 let held = Date().timeIntervalSince(startedAt)
                 await MainActor.run { status = "Ready"; hud.showNote(Delivery.emptyNote(heldSeconds: held, key: triggerName), seconds: 2.5) }
                 return
             }
-            let result = await DictateFormatter.format(raw, tone: tone, useAI: ai, vocabulary: vocab)
+            let result = await DictateFormatter.format(raw, tone: tone, style: style, useAI: ai, vocabulary: vocab,
+                                                       replacements: reps, snippets: snips, alternatives: heardRes.1)
             await self.deliver(result, heard: raw, to: app, savedFocus: savedFocus)   // deliver is @MainActor
         }
     }

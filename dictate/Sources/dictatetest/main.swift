@@ -163,6 +163,26 @@ expectTrue("accepts it's/an fix", Faithfulness.check(original: "its going to rai
 expectTrue("rejects two dropped words in a short text", !Faithfulness.check(original: "buy milk eggs bread and coffee today",
            formatted: "Buy milk and coffee today.").ok)
 
+print("— polish & FactGuard —")
+expectTrue("polish triggers AI on 4+ word non-code sentences",
+           Rules.needsAI("can this working Mac", tone: .neutral, style: .polish)
+           && !Rules.needsAI("ok", tone: .neutral, style: .polish)
+           && !Rules.needsAI("git status check branch", tone: .code, style: .polish))
+expectTrue("FactGuard allows clear rewriting",
+           FactGuard.check(original: "can this- Capable of working on a Mac, paste text in the bar where I type and confirm",
+                           rewritten: "Can this work on a Mac and paste text into the typing bar to confirm?").ok)
+expectTrue("FactGuard rejects flipped negation",
+           !FactGuard.check(original: "send the email to Rahul", rewritten: "Don't send the email to Rahul.").ok)
+expectTrue("FactGuard rejects changed number",
+           !FactGuard.check(original: "meet at 5 with Rahul", rewritten: "Meet at 6 with Rahul.").ok)
+expectTrue("FactGuard rejects dropped name",
+           !FactGuard.check(original: "tell Rahul the plan", rewritten: "Tell him the plan.").ok)
+expectTrue("FactGuard rejects chatty LLM prefix",
+           !FactGuard.check(original: "send the report today", rewritten: "Here is the cleaned text: Send the report today.").ok)
+expectTrue("FactGuard rejects bloated hallucination",
+           !FactGuard.check(original: "send the report by Friday",
+                            rewritten: "Certainly, I can help with that! You should send the comprehensive quarterly report to everyone on the team before Friday afternoon.").ok)
+
 print("— Fn key —")
 expectTrue("missing 🌐 setting = macOS default, not 'Do Nothing'", KeyPolicy.fnAction(from: nil) == -1
            && KeyPolicy.fnAction(from: 0) == 0 && KeyPolicy.fnAction(from: NSNumber(value: 2)) == 2)
@@ -243,6 +263,13 @@ if args.contains("--ai") {
         print("   [\(r.path)]\n\(r.text.split(separator: "\n").map { "   " + $0 }.joined(separator: "\n"))")
         expectTrue("AI result is faithful or safely fell back", r.path.hasPrefix("AI") || r.path.hasPrefix("rules"))
         expectTrue("groceries kept", ["milk", "eggs", "bread", "coffee"].allSatisfy { r.text.lowercased().contains($0) })
+
+        let ctx = CursorContext(appName: "Antigravity", windowTitle: "Mini chat", beforeCursor: "Let's check ")
+        let rp = await DictateFormatter.format("can this- Capable of working on a Mac and paste in the bar where I type",
+                                               tone: .neutral, style: .polish, vocabulary: ["Rahul"], alternatives: ["Wispr Flow"], cursorContext: ctx)
+        print("   [polish: \(rp.path)] \(rp.text)")
+        expectTrue("polish AI ran or safely fell back", rp.path.hasPrefix("AI") || rp.path.hasPrefix("rules"))
+        expectTrue("polish kept core meaning", rp.text.lowercased().contains("mac") && rp.text.lowercased().contains("paste"))
     }
 }
 
