@@ -25,6 +25,10 @@ expect("join adds a space between sentences", SpeechEngine.join("See you next we
 expect("join keeps existing space", SpeechEngine.join("Hi", " there"), "Hi there")
 expect("join before punctuation", SpeechEngine.join("Hi", ", there"), "Hi, there")
 expect("join empty", SpeechEngine.join("", "Hi"), "Hi")
+expectTrue("speech model lingers across presses", SpeechEngine.analyzerOptions().modelRetention == .lingering)
+expectTrue("merges unique N-best alternatives cleanly",
+           SpeechEngine.mergeAlternatives([" check whisper flow", "Check Whisper Flow", "Check Wispr Flow"], primary: "Check whisper flow")
+           == ["Check Whisper Flow", "Check Wispr Flow"])
 
 print("— vocabulary —")
 Vocabulary.ensureUserFile()
@@ -237,7 +241,8 @@ if args.contains("--live") {
         try await Task.sleep(nanoseconds: 20_000_000)
     }
     let t0 = Date()
-    let heard = await rec.stop()
+    let liveResult = await rec.stopWithAlternatives()
+    let heard = liveResult.text
     let releaseMs = Int(Date().timeIntervalSince(t0) * 1000)
     let r = await DictateFormatter.format(heard, tone: .neutral)
     print("   heard: \(heard)\n   key-release → final text: \(releaseMs) ms · \(r.path)\n\(r.text.split(separator: "\n").map { "   | " + $0 }.joined(separator: "\n"))")

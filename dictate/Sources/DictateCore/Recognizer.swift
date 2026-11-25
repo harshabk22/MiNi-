@@ -10,34 +10,66 @@ public enum SpeechEngine {
 
     /// live: also report partial ("volatile") text while you're still speaking, for the pop-up preview.
     /// Not `.progressiveTranscription`: that preset adds `fastResults`, which Apple documents as less accurate,
-    /// and the final text would come from it too. Live partials + full-accuracy finals instead.
+    /// and the final text would come from it too. Live partials + full-accuracy finals + N-best alternatives instead.
     static func makeTranscriber(live: Bool = false) -> SpeechTranscriber {
-        live ? SpeechTranscriber(locale: locale, transcriptionOptions: [], reportingOptions: [.volatileResults], attributeOptions: [])
-             : SpeechTranscriber(locale: locale, preset: .transcription)
+        live ? SpeechTranscriber(locale: locale, transcriptionOptions: [],
+                                 reportingOptions: [.volatileResults, .alternativeTranscriptions], attributeOptions: [])
+             : SpeechTranscriber(locale: locale, transcriptionOptions: [],
+                                 reportingOptions: [.alternativeTranscriptions], attributeOptions: [])
+    }
+
+    /// Keep the speech model lingering in OS memory between dictations so subsequent presses start faster.
+    public static func analyzerOptions() -> SpeechAnalyzer.Options {
+        SpeechAnalyzer.Options(priority: .userInitiated, modelRetention: .lingering)
+    }
+
+    /// Deduplicate N-best alternatives against the primary transcript while keeping helpful capitalization/spelling variants.
+    public static func mergeAlternatives(_ candidates: [String], primary: String, limit: Int = 3) -> [String] {
+        let primaryTrimmed = primary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let primaryCaps = primaryTrimmed.filter(\.isUppercase).count
+        var seen = Set<String>([primaryTrimmed])
+        var out: [String] = []
+        for raw in candidates {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+            if trimmed.caseInsensitiveCompare(primaryTrimmed) == .orderedSame,
+               trimmed.filter(\.isUppercase).count <= primaryCaps { continue }
+            out.append(trimmed)
+            if out.count >= limit { break }
+        }
+        return out
     }
 
     /// Hidden switch for comparing engines on your own voice: `defaults write local.mini.dictate engine dictation`
     /// uses Apple's DictationTranscriber (same models as macOS Dictation); anything else uses SpeechTranscriber.
     public static var useDictation: Bool { UserDefaults.standard.string(forKey: "engine") == "dictation" }
 
-    /// The live recognizer module and its results as (text, isFinal), for whichever engine is selected.
+    /// The live recognizer module and its results as (text, isFinal, alternatives), for whichever engine is selected.
     /// Falls back to SpeechTranscriber if the dictation model isn't installed (never downloads anything).
-    static func liveModule() async -> (any SpeechModule, AsyncThrowingStream<(String, Bool), Error>) {
+    static func liveModule() async -> (any SpeechModule, AsyncThrowingStream<(String, Bool, [String]), Error>) {
         if useDictation {
-            let t = DictationTranscriber(locale: locale, contentHints: [], transcriptionOptions: [.punctuation],
+            let t = DictationTranscriber(locale: locale, contentHints: [.shortForm], transcriptionOptions: [.punctuation],
                                          reportingOptions: [.volatileResults], attributeOptions: [])
             let needsInstall = (try? await AssetInventory.assetInstallationRequest(supporting: [t])) != nil
             if !needsInstall {
                 return (t, AsyncThrowingStream { c in
-                    Task { do { for try await r in t.results { c.yield((String(r.text.characters), r.isFinal)) }; c.finish() }
-                           catch { c.finish(throwing: error) } }
+                    Task { do {
+                        for try await r in t.results {
+                            c.yield((String(r.text.characters), r.isFinal, r.alternatives.map { String($0.characters) }))
+                        }
+                        c.finish()
+                    } catch { c.finish(throwing: error) } }
                 })
             }
         }
         let t = makeTranscriber(live: true)
         return (t, AsyncThrowingStream { c in
-            Task { do { for try await r in t.results { c.yield((String(r.text.characters), r.isFinal)) }; c.finish() }
-                   catch { c.finish(throwing: error) } }
+            Task { do {
+                for try await r in t.results {
+                    c.yield((String(r.text.characters), r.isFinal, r.alternatives.map { String($0.characters) }))
+                }
+                c.finish()
+            } catch { c.finish(throwing: error) } }
         })
     }
 
@@ -58,7 +90,7 @@ public enum SpeechEngine {
     public static func transcribe(file url: URL, vocab: [String] = []) async throws -> String {
         let file = try AVAudioFile(forReading: url)
         let transcriber = makeTranscriber()
-        let analyzer = SpeechAnalyzer(modules: [transcriber])
+        let analyzer = SpeechAnalyzer(modules: [transcriber], options: analyzerOptions())
         try await analyzer.setContext(context(vocab))
         async let text: String = {
             var s = ""
@@ -83,12 +115,12 @@ public final class LiveSession: @unchecked Sendable {
     private var target: AVAudioFormat?
     private var backlog: [AVAudioPCMBuffer] = []        // audio heard before the speech model was ready
     private var analyzer: SpeechAnalyzer?
-    private var results: Task<String, Error>?
+    private var results: Task<(text: String, alternatives: [String]), Error>?
     fileprivate var setup: Task<Void, Error>?
 
     fileprivate func attachModel(vocab: [String], partial: (@Sendable (String) -> Void)?) async throws {
         let (module, texts) = await SpeechEngine.liveModule()
-        let analyzer = SpeechAnalyzer(modules: [module])
+        let analyzer = SpeechAnalyzer(modules: [module], options: SpeechEngine.analyzerOptions())
         try await analyzer.setContext(SpeechEngine.context(vocab))
         guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [module]) else {
             throw NSError(domain: "MiniDictate", code: 1, userInfo: [NSLocalizedDescriptionKey: "No audio format for speech model"])
@@ -97,10 +129,17 @@ public final class LiveSession: @unchecked Sendable {
         let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream()
         results = Task {
             var s = ""
-            for try await (text, isFinal) in texts {
-                if isFinal { s = SpeechEngine.join(s, text) } else { partial?(SpeechEngine.join(s, text)) }
+            var alts: [String] = []
+            for try await (text, isFinal, segAlts) in texts {
+                if isFinal {
+                    s = SpeechEngine.join(s, text)
+                    let merged = SpeechEngine.mergeAlternatives(segAlts, primary: text, limit: 2)
+                    for a in merged where !alts.contains(a) && alts.count < 6 { alts.append(a) }
+                } else {
+                    partial?(SpeechEngine.join(s, text))
+                }
             }
-            return s
+            return (s, alts)
         }
         self.analyzer = analyzer
         try await analyzer.start(inputSequence: stream)
@@ -192,14 +231,20 @@ public final class LiveSession: @unchecked Sendable {
         return error == nil && out.frameLength > 0 ? out : nil
     }
 
-    /// Final transcript (waits for a model that is still loading, so audio from a quick press is still used).
-    public func finish() async -> String {
-        guard (try? await setup?.value) != nil else { return "" }
+    /// Final transcript plus N-best alternatives (waits for a model that is still loading, so quick presses keep audio).
+    public func finishWithAlternatives() async -> (text: String, alternatives: [String]) {
+        guard (try? await setup?.value) != nil else { return ("", []) }
         lock.withLock { continuation }?.finish()
         try? await analyzer?.finalizeAndFinishThroughEndOfInput()
-        let text = ((try? await results?.value) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let res = (try? await results?.value) ?? (text: "", alternatives: [])
+        let text = res.0.trimmingCharacters(in: .whitespacesAndNewlines)
         finishClip(heard: text)
-        return text
+        return (text, res.1)
+    }
+
+    /// Final transcript (waits for a model that is still loading, so audio from a quick press is still used).
+    public func finish() async -> String {
+        await finishWithAlternatives().text
     }
 
     /// Throw it away.
@@ -295,6 +340,11 @@ public final class LiveRecognizer: @unchecked Sendable {
             }
         }
         try await currentSession?.setup?.value
+    }
+
+    /// Stop listening and return the final transcript plus N-best alternatives.
+    public func stopWithAlternatives() async -> (text: String, alternatives: [String]) {
+        await detach()?.finishWithAlternatives() ?? ("", [])
     }
 
     /// Stop listening and return the final transcript.
