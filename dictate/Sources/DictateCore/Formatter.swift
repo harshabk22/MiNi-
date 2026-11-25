@@ -303,9 +303,30 @@ public enum Faithfulness {
 /// Semantic safety check for Clear Rewrite (polish) mode: allows natural rewording while blocking changed numbers,
 /// dropped proper names, flipped negations, chatty LLM prefixes, or large length drift.
 public enum FactGuard {
-    static let chatPrefixes = ["here is", "here's the", "sure,", "certainly,", "i can't", "i cannot", "sorry, i can't"]
+    static let chatPrefixes = ["here is", "here's the", "here's a", "sure,", "sure!", "certainly,", "output:", "i can't", "i cannot", "i'm sorry", "sorry, i can't"]
+    static let nonNameStarters: Set<String> = ["ok", "okay", "alright", "yeah", "yep", "nope", "um", "uh", "email", "emails", "wifi", "online", "apps", "app", "ui", "api"]
 
-    public static func check(original: String, rewritten: String) -> (ok: Bool, reason: String) {
+    private static func stripContractionSuffix(_ s: String) -> String {
+        for suf in ["'s", "'ll", "'re", "'ve", "'d", "'m", "n't"] where s.hasSuffix(suf) && s.count > suf.count + 1 {
+            return String(s.dropLast(suf.count))
+        }
+        return s
+    }
+
+    private static func leadingProperNames(_ s: String) -> Set<String> {
+        let r = try! NSRegularExpression(pattern: "(?:^|[.?!:]\\s+|\\n(?:• |\\d+\\.\\s+)?)([A-Z][a-zA-Z'-]+)", options: [.anchorsMatchLines])
+        let ns = s as NSString
+        var out: Set<String> = []
+        for m in r.matches(in: s, range: NSRange(location: 0, length: ns.length)) {
+            let w = ns.substring(with: m.range(at: 1))
+            let low = stripContractionSuffix(w.lowercased())
+            guard low.count >= 3, !nonNameStarters.contains(low), Vocabulary.isLikelyName(low) else { continue }
+            out.insert(w.lowercased())
+        }
+        return out
+    }
+
+    public static func check(original: String, rewritten: String, vocabulary: [String] = []) -> (ok: Bool, reason: String) {
         let trimmed = rewritten.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return (false, "empty") }
         let origTrimmed = original.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -323,13 +344,20 @@ public enum FactGuard {
             return (false, "negation changed")
         }
         let outWords = Set(Eval.words(rewritten))
-        let requiredNames = Faithfulness.names(meant).filter { !NameFixer.englishWords.contains($0) }
-        guard requiredNames.allSatisfy({ outWords.contains($0) }) else {
-            return (false, "name dropped")
+        let vocabInOut = vocabulary.flatMap { Eval.words($0) }.filter { outWords.contains($0) }
+        var requiredNames = Faithfulness.names(meant).filter { !NameFixer.englishWords.contains(stripContractionSuffix($0)) }
+        requiredNames.formUnion(leadingProperNames(meant))
+        for name in requiredNames {
+            if outWords.contains(name) { continue }
+            // Permit fixing a misheard name to an explicit vocabulary entry present in the rewrite.
+            let fixedByVocab = vocabInOut.contains {
+                NameFixer.similarity(name, $0) >= 0.5 || NameFixer.phoneticKey(name) == NameFixer.phoneticKey($0)
+            }
+            if !fixedByVocab { return (false, "name dropped") }
         }
         let o = Faithfulness.wordCount(meant), r = Faithfulness.wordCount(rewritten)
         guard r >= max(1, Int(Double(o) * 0.5)) else { return (false, "too short") }
-        guard r <= max(o + 8, Int(Double(o) * 1.6)) else { return (false, "too long") }
+        guard r <= max(o + 2, Int((Double(o) * 1.6).rounded(.up))) else { return (false, "too long") }
         return (true, "ok")
     }
 }

@@ -154,16 +154,21 @@ public final class LiveSession: @unchecked Sendable {
 
     /// Opt-in (`defaults write local.mini.dictate saveClips -bool true`): your recording, kept on this Mac only, so
     /// `dictatetest --eval-dir` can measure accuracy on your own voice. Off by default.
-    fileprivate var clip: AVAudioFile?
-    public private(set) var clipURL: URL?
+    private let clipLock = NSLock()
+    fileprivate var _clip: AVAudioFile?
+    fileprivate var _clipURL: URL?
+    public var clipURL: URL? { clipLock.withLock { _clipURL } }
 
     fileprivate func startClip(format: AVAudioFormat) {
         let dir = Vocabulary.folder.appendingPathComponent("clips")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let stamp = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
         let url = dir.appendingPathComponent("\(stamp).caf")
-        clip = try? AVAudioFile(forWriting: url, settings: format.settings)
-        clipURL = clip == nil ? nil : url
+        let opened = try? AVAudioFile(forWriting: url, settings: format.settings)
+        clipLock.withLock {
+            _clip = opened
+            _clipURL = opened == nil ? nil : url
+        }
         // keep the newest 50 recordings
         let files = ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [])
             .filter { $0.pathExtension == "caf" }.sorted { $0.lastPathComponent > $1.lastPathComponent }
@@ -176,9 +181,12 @@ public final class LiveSession: @unchecked Sendable {
     /// Saves what the recognizer heard next to the recording (`<clip>.heard.txt`). Copy it to `<clip>.txt` and correct
     /// it to what you said to add the clip to your test set.
     fileprivate func finishClip(heard: String) {
-        clip = nil
-        guard let clipURL else { return }
-        try? heard.write(to: clipURL.deletingPathExtension().appendingPathExtension("heard.txt"), atomically: true, encoding: .utf8)
+        let url = clipLock.withLock { () -> URL? in
+            _clip = nil
+            return _clipURL
+        }
+        guard let url else { return }
+        try? heard.write(to: url.deletingPathExtension().appendingPathExtension("heard.txt"), atomically: true, encoding: .utf8)
     }
 
     /// Audio frames received so far (the no-audio watchdog and tests read it).
@@ -187,7 +195,7 @@ public final class LiveSession: @unchecked Sendable {
 
     /// Audio in. Kept in the backlog until the speech model is ready.
     public func feed(_ buffer: AVAudioPCMBuffer) {
-        try? clip?.write(from: buffer)
+        clipLock.withLock { if let c = _clip { try? c.write(from: buffer) } }
         lock.withLock { frames += Int(buffer.frameLength) }
         lock.withLock {
             guard let continuation else {
@@ -233,7 +241,11 @@ public final class LiveSession: @unchecked Sendable {
 
     /// Final transcript plus N-best alternatives (waits for a model that is still loading, so quick presses keep audio).
     public func finishWithAlternatives() async -> (text: String, alternatives: [String]) {
-        guard (try? await setup?.value) != nil else { return ("", []) }
+        guard (try? await setup?.value) != nil else {
+            results?.cancel()
+            finishClip(heard: "")
+            return ("", [])
+        }
         lock.withLock { continuation }?.finish()
         try? await analyzer?.finalizeAndFinishThroughEndOfInput()
         let res = (try? await results?.value) ?? (text: "", alternatives: [])
@@ -249,8 +261,13 @@ public final class LiveSession: @unchecked Sendable {
 
     /// Throw it away.
     public func cancel() async {
-        clip = nil
-        if let clipURL { try? FileManager.default.removeItem(at: clipURL) }      // cancelled audio is never kept
+        let url = clipLock.withLock { () -> URL? in
+            _clip = nil
+            let u = _clipURL
+            _clipURL = nil
+            return u
+        }
+        if let url { try? FileManager.default.removeItem(at: url) }          // cancelled audio is never kept
         _ = try? await setup?.value
         lock.withLock { continuation }?.finish()
         await analyzer?.cancelAndFinishNow()

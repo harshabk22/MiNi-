@@ -15,15 +15,19 @@ let controller = DictateController()
 app.delegate = controller
 app.run()
 
+private let diagLock = NSLock()
+
 /// Setup diagnostics: permission status and dictation outcomes (counts only — never your words or keys typed).
 func diag(_ line: String) {
-    let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/MiniDictate")
-    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-    let url = dir.appendingPathComponent("diagnostics.log")
     let f = ISO8601DateFormatter(); f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]   // ms: event order
     let entry = "\(f.string(from: Date())) \(line)\n"
-    if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(entry.data(using: .utf8)!); try? h.close() }
-    else { try? entry.write(to: url, atomically: true, encoding: .utf8) }
+    diagLock.withLock {
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/MiniDictate")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let url = dir.appendingPathComponent("diagnostics.log")
+        if let h = try? FileHandle(forWritingTo: url) { h.seekToEndOfFile(); h.write(entry.data(using: .utf8)!); try? h.close() }
+        else { try? entry.write(to: url, atomically: true, encoding: .utf8) }
+    }
 }
 
 final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, @unchecked Sendable {
@@ -68,7 +72,10 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     var savedCursorContext: CursorContext?
     var pendingCursorContext: CursorContext?
     var pressSeq: UInt64 = 0
+    var activeSessionSeq: UInt64 = 0
+    var dictationSeq: UInt64 = 0
     var swallowPasteLastUp = false
+    var pastingLast = false
     var startedAt = Date()
     /// Key held to dictate: Fn (default) or Right ⌥, for people who keep Fn/🌐 for macOS.
     var useRightOption: Bool { UserDefaults.standard.bool(forKey: "useRightOption") }
@@ -97,9 +104,16 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         recognizer.onAudioError = { [weak self] err in
             DispatchQueue.main.async {
                 diag("listening failed: \(err.localizedDescription)")
-                guard let self, self.recording else { return }
-                self.recording = false; self.handsFree = false; self.countdown?.invalidate(); self.micOpen = false
-                self.hud.showNote("Couldn't start the microphone", seconds: 3)
+                guard let self else { return }
+                let wasRecording = self.recording
+                self.micOpen = false
+                if let old = self.recognizer.detach() { Task { await old.cancel() } }
+                if wasRecording {
+                    self.recording = false; self.handsFree = false; self.countdown?.invalidate()
+                    self.savedFocusElement = nil; self.savedCursorContext = nil
+                    self.status = "Ready"
+                    self.hud.showNote("Couldn't start the microphone", seconds: 3)
+                }
             }
         }
         AVCaptureDevice.requestAccess(for: .audio) { _ in }
@@ -263,6 +277,7 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     func open(_ s: String) { if let u = URL(string: s) { NSWorkspace.shared.open(u) } }
 
     @objc func copyHistory(_ sender: NSMenuItem) {
+        guard history.indices.contains(sender.tag) else { return }
         NSPasteboard.general.clearContents(); NSPasteboard.general.setString(history[sender.tag].text, forType: .string)
     }
     @objc func toggleAI() { useAI.toggle(); UserDefaults.standard.set(useAI, forKey: "useAI") }
@@ -324,6 +339,9 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
 
     /// Returns true to swallow the key (only Escapes that belong to Mini Dictate).
     func handle(type: CGEventType, event: CGEvent) -> Bool {
+        if event.getIntegerValueField(.eventSourceUserData) == KeyPolicy.syntheticEventTag {
+            return false
+        }
         let code = event.getIntegerValueField(.keyboardEventKeycode)
         if type == .keyUp {
             if code == Self.escapeKey && swallowEscapeUp { swallowEscapeUp = false; return true }
@@ -331,6 +349,7 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             return false
         }
         if type == .keyDown {
+            if code == 9 && swallowPasteLastUp { return true }
             if Self.fnKeys.contains(code) || event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return false }
             if !recording && KeyPolicy.isPasteLastShortcut(code: code, flags: event.flags.rawValue) && !history.isEmpty {
                 swallowPasteLastUp = true
@@ -392,12 +411,24 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             pendingFocusElement = nil
             pendingCursorContext = nil
             Task.detached(priority: .userInitiated) { [weak self] in
-                let el = FocusProbe.captureEditableElement(in: appAtPress)
-                let ctx = FocusProbe.cursorContext(in: appAtPress)
+                let snap = FocusProbe.capturePressSnapshot(in: appAtPress)
                 DispatchQueue.main.async {
                     guard let me = self, me.pressSeq == seq else { return }
-                    me.pendingFocusElement = el
-                    me.pendingCursorContext = ctx
+                    me.pendingFocusElement = snap.element
+                    me.pendingCursorContext = snap.context
+                    if me.recording && me.activeSessionSeq == seq {
+                        if me.savedFocusElement == nil { me.savedFocusElement = snap.element }
+                        if me.savedCursorContext == nil, let ctx = snap.context {
+                            me.savedCursorContext = ctx
+                            if me.useAI {
+                                let tone = Tone.forApp(bundleID: me.targetApp?.bundleIdentifier)
+                                let style = me.formatStyle, v = me.vocab
+                                Task.detached(priority: .userInitiated) {
+                                    AIFormatter.shared.prepare(tone: tone, style: style, context: ctx, vocabulary: v)
+                                }
+                            }
+                        }
+                    }
                 }
             }
             openMic()                                 // starts off the main thread; thrown away if this is a tap or shortcut
@@ -411,12 +442,20 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             pending?.cancel(); pending = nil
             if ignoreNextFnUp { ignoreNextFnUp = false; return }
             if recording && !handsFree { finishRecording(); return }
-            if !recording { closeMic(); pendingApp = nil; pendingFocusElement = nil; pendingCursorContext = nil }               // it was a tap or a shortcut, not dictation
-            // count quick taps for hands-free mode
-            guard !recording, !otherKeyPressed, Date().timeIntervalSince(fnDownAt) < Self.tapMax else { taps.removeAll(); return }
-            let now = Date()
-            taps = taps.filter { now.timeIntervalSince($0) < Self.tripleWindow } + [now]
-            if taps.count >= 3 { taps.removeAll(); startRecording(handsFree: true) }
+            // count quick taps for hands-free mode before deciding whether to clear press snapshot
+            let quickTap = !recording && !otherKeyPressed && Date().timeIntervalSince(fnDownAt) < Self.tapMax
+            if quickTap {
+                let now = Date()
+                taps = taps.filter { now.timeIntervalSince($0) < Self.tripleWindow } + [now]
+                if taps.count >= 3 {
+                    taps.removeAll()
+                    startRecording(handsFree: true)
+                    return
+                }
+            } else {
+                taps.removeAll()
+            }
+            if !recording { closeMic(); pendingApp = nil; pendingFocusElement = nil; pendingCursorContext = nil }
         }
     }
 
@@ -437,7 +476,10 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                               self?.open("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") })
             return
         }
+        reloadVocab()
         recording = true; handsFree = hf; startedAt = Date()
+        dictationSeq &+= 1
+        activeSessionSeq = pressSeq
         targetApp = pendingApp ?? NSWorkspace.shared.frontmostApplication
         savedFocusElement = pendingFocusElement
         savedCursorContext = pendingCursorContext
@@ -445,7 +487,6 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         hud.showListening(handsFree: hf)
         play("Tink")
         if hf { startCountdown() }
-        reloadVocab()
         // Load the AI model while the user speaks (it is unloaded after a pause and would cost ~3.5 s at release).
         if useAI {
             let tone = Tone.forApp(bundleID: targetApp?.bundleIdentifier)
@@ -456,6 +497,8 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         }
         if !openMic() {
             recording = false; handsFree = false; countdown?.invalidate()
+            savedFocusElement = nil; savedCursorContext = nil
+            status = "Ready"
             hud.showNote("Couldn't start the microphone", seconds: 3)
             return
         }
@@ -538,8 +581,10 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
 
     func cancelRecording() {
         recording = false; handsFree = false; countdown?.invalidate()
+        dictationSeq &+= 1
         pendingApp = nil; pendingFocusElement = nil; savedFocusElement = nil
         pendingCursorContext = nil; savedCursorContext = nil
+        AIFormatter.shared.invalidatePrepared()
         status = "Ready"
         hud.showNote("Cancelled")
         closeMic()
@@ -547,12 +592,19 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
 
     @MainActor
     func pasteLast() {
-        guard let last = history.first else { return }
+        guard !pastingLast, let last = history.first else { return }
+        pastingLast = true
         let app = NSWorkspace.shared.frontmostApplication
         Task { @MainActor in
+            defer { self.pastingLast = false }
             let focus = FocusProbe.focused(in: app)
             guard !focus.secure, !Paster.isSecureInputActive else {
                 hud.showText(last.text, title: "Password field — not pasted")
+                return
+            }
+            let finderNoField = app?.bundleIdentifier == "com.apple.finder" && !focus.editable
+            guard !focus.knownNonText && !finderNoField && app != nil else {
+                hud.showText(last.text, title: "No text box selected")
                 return
             }
             let outcome = await Paster.paste(last.text, into: app, focusEditable: focus.editable)
@@ -571,6 +623,8 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         guard recording else { return }
         recording = false; handsFree = false; countdown?.invalidate()
         hud.showWorking()
+        let mySeq = dictationSeq
+        let runStartedAt = startedAt
         let app = targetApp
         let savedFocus = savedFocusElement
         let ctx = savedCursorContext
@@ -584,20 +638,33 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             let raw = heardRes.0
             diag("stopped: heard \(raw.split(separator: " ").count) words")      // count only
             guard !raw.isEmpty else {
-                let held = Date().timeIntervalSince(startedAt)
-                await MainActor.run { status = "Ready"; hud.showNote(Delivery.emptyNote(heldSeconds: held, key: triggerName), seconds: 2.5) }
+                AIFormatter.shared.invalidatePrepared()
+                let held = Date().timeIntervalSince(runStartedAt)
+                await MainActor.run {
+                    guard self.dictationSeq == mySeq, !self.recording else { return }
+                    self.status = "Ready"
+                    self.hud.showNote(Delivery.emptyNote(heldSeconds: held, key: self.triggerName), seconds: 2.5)
+                }
                 return
             }
             let result = await DictateFormatter.format(raw, tone: tone, style: style, useAI: ai, vocabulary: vocab,
                                                        replacements: reps, snippets: snips, alternatives: heardRes.1,
                                                        cursorContext: ctx)
-            await self.deliver(result, heard: raw, to: app, savedFocus: savedFocus)   // deliver is @MainActor
+            await self.deliver(result, heard: raw, to: app, savedFocus: savedFocus, seq: mySeq, startedAt: runStartedAt)
         }
     }
 
     /// Paste only if a text box has the cursor; otherwise keep it in the card for Copy.
     @MainActor
-    func deliver(_ result: FormatResult, heard: String, to app: NSRunningApplication?, savedFocus: AXUIElement? = nil) async {
+    func deliver(_ result: FormatResult, heard: String, to app: NSRunningApplication?,
+                 savedFocus: AXUIElement? = nil, seq: UInt64, startedAt runStartedAt: Date) async {
+        // If a newer dictation started while AI formatting ran, save to history without hijacking focus/HUD.
+        if recording || micOpen || dictationSeq != seq {
+            historyStore.append(HistoryEntry(text: result.text, heard: heard, path: result.path, app: app?.localizedName ?? "?", date: Date()),
+                                to: &history)
+            diag("result: \(result.path) · superseded by newer dictation · saved to history · \(String(format: "%.1f", Date().timeIntervalSince(runStartedAt)))s")
+            return
+        }
         var focus = FocusProbe.focused(in: app)
         var repaired = false
         // If focus dropped off the typing bar onto a container/web area while pressing Fn, put the cursor back first.
@@ -641,6 +708,6 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         historyStore.append(HistoryEntry(text: result.text, heard: heard, path: result.path, app: app?.localizedName ?? "?", date: Date()),
                             to: &history)
         status = pasted ? "Last: pasted into \(app?.localizedName ?? "app")" : "Last: kept in pop-up"
-        diag("result: \(result.path) · app=\(app?.bundleIdentifier ?? "?") · role=\(focus.role) editable=\(focus.editable)\(repaired ? " (cursor moved to text box)" : "") · pasted=\(pasted) (\(pasteOutcome)) · \(String(format: "%.1f", Date().timeIntervalSince(startedAt)))s")
+        diag("result: \(result.path) · app=\(app?.bundleIdentifier ?? "?") · role=\(focus.role) editable=\(focus.editable)\(repaired ? " (cursor moved to text box)" : "") · pasted=\(pasted) (\(pasteOutcome)) · \(String(format: "%.1f", Date().timeIntervalSince(runStartedAt)))s")
     }
 }

@@ -60,8 +60,18 @@ expect("expands snippet only on full utterance",
 expect("ignores snippet mid-sentence",
        Rules.apply("send my calendly link please", tone: .neutral, replacements: parsedRules.replacements, snippets: parsedRules.snippets),
        "Send my calendly link please")
-expectTrue("spelling hints keep proper names and drop calendar/ordinary words",
-           Vocabulary.spellingHints(from: ["Rahul", "Monday", "hello", "Wispr"]) == ["Rahul", "Wispr"])
+expectTrue("spelling hints keep proper names, multi-word names, and drop single ordinary words",
+           Vocabulary.spellingHints(from: ["Rahul", "Mini Dictate", "Monday", "hello", "Wispr"]) == ["Rahul", "Mini Dictate", "Wispr"])
+expectTrue("parseUserLines splits on earliest arrow and longest-first replacement applies cleanly",
+           Vocabulary.parseUserLines("foo -> bar → baz").replacements == [Vocabulary.Replacement(wrong: "foo", right: "bar → baz")]
+           && Rules.applyReplacements("use api gateway now", replacements: [
+               Vocabulary.Replacement(wrong: "api", right: "API"),
+               Vocabulary.Replacement(wrong: "api gateway", right: "API Gateway"),
+           ].sorted { $0.wrong.count > $1.wrong.count }) == "use API Gateway now")
+let repPriority = await DictateFormatter.format("hey Rehal", tone: .code, style: .literal, useAI: false,
+                                                vocabulary: ["Rahul"],
+                                                replacements: [Vocabulary.Replacement(wrong: "Rehal", right: "Rahil")])
+expect("explicit replacement takes priority over phonetic NameFixer", repPriority.text, "hey Rahil")
 
 print("— rules —")
 expect("fillers removed", Rules.apply("um so I think uh we should go", tone: .neutral), "So I think we should go")
@@ -182,6 +192,17 @@ expectTrue("FactGuard rejects chatty LLM prefix",
 expectTrue("FactGuard rejects bloated hallucination",
            !FactGuard.check(original: "send the report by Friday",
                             rewritten: "Certainly, I can help with that! You should send the comprehensive quarterly report to everyone on the team before Friday afternoon.").ok)
+expectTrue("FactGuard enforces 1.6x ceiling on short inputs (no 2.6x bloat)",
+           !FactGuard.check(original: "send the note today now",
+                            rewritten: "Please go ahead and make sure that you send the note out today right now please.").ok)
+expectTrue("FactGuard allows ASR name fix when replacement is in vocabulary",
+           FactGuard.check(original: "hey Raol check this", rewritten: "Hey Rahul, check this.", vocabulary: ["Rahul"]).ok)
+expectTrue("FactGuard rejects dropped sentence-initial non-English proper name",
+           !FactGuard.check(original: "Rahul will join at 5", rewritten: "He will join at 5.").ok)
+expectTrue("FactGuard accepts spoken vs formatted currency numbers ($3,000 == three thousand)",
+           FactGuard.check(original: "the budget is three thousand dollars", rewritten: "The budget is $3,000.").ok)
+expectTrue("FactGuard rejects 'Output:' prefix",
+           !FactGuard.check(original: "send the report today", rewritten: "Output: Send the report today.").ok)
 
 print("— Fn key —")
 expectTrue("missing 🌐 setting = macOS default, not 'Do Nothing'", KeyPolicy.fnAction(from: nil) == -1
@@ -218,6 +239,15 @@ let longPrefix = String(repeating: "a", count: 250) + " tail"
 expect("cursor slice truncates to 200 chars before cursor",
        FocusProbe.sliceBeforeCursor(longPrefix, locationUtf16: 255, maxChars: 200) ?? "",
        String(longPrefix.suffix(200)))
+expectTrue("cursor slice inside surrogate pair never overshoots into following text",
+           !(FocusProbe.sliceBeforeCursor("Hi 🚀 end", locationUtf16: 4, maxChars: 200) ?? "").contains("end"))
+expectTrue("cursorContext data returns nil for AXSecureTextField role even if secure input flag is off",
+           FocusProbe.isSecureRole("AXSecureTextField", subrole: "")
+           && FocusProbe.contextFromAXData(appName: "Safari", windowTitle: "Bank Login", role: "AXSecureTextField", subrole: "", editable: false, value: "secret123", cursorLocationUtf16: 9, secureInputActive: false) == nil
+           && FocusProbe.contextFromAXData(appName: "1Password", windowTitle: "Unlock", role: "AXTextField", subrole: "", editable: true, value: "secret", cursorLocationUtf16: 6, secureInputActive: true) == nil)
+expectTrue("cursorContext data omits beforeCursor on non-editable static elements",
+           FocusProbe.contextFromAXData(appName: "Safari", windowTitle: "Docs", role: "AXStaticText", subrole: "", editable: false, value: "Private page text", cursorLocationUtf16: nil, secureInputActive: false)?.beforeCursor == nil)
+expectTrue("synthetic event tag is non-zero", KeyPolicy.syntheticEventTag != 0)
 expectTrue("cursor slice returns nil when empty or at start",
            FocusProbe.sliceBeforeCursor("hello", locationUtf16: 0, maxChars: 200) == nil)
 let emojiText = "Hi 🚀🚀🚀🚀🚀🚀🚀🚀🚀 end"
@@ -282,15 +312,22 @@ if args.contains("--ai") {
     if !AIFormatter.shared.isAvailable {
         print("⚠️  Apple Intelligence model not available — Mini Dictate will use rules only")
     } else {
-        AIFormatter.shared.prepare(tone: .neutral)
-        expectTrue("prepared session is used once, for the same tone only", AIFormatter.shared.takePrepared(tone: .casual) == nil
-                   && AIFormatter.shared.takePrepared(tone: .neutral) != nil && AIFormatter.shared.takePrepared(tone: .neutral) == nil)
+        let ctx = CursorContext(appName: "Antigravity", windowTitle: "Mini chat", beforeCursor: "Let's check ")
+        AIFormatter.shared.prepare(tone: .neutral, style: .polish, context: ctx, vocabulary: ["Rahul"])
+        expectTrue("prepared session matches tone, style, context and can be invalidated",
+                   AIFormatter.shared.takePrepared(tone: .casual, style: .polish, context: ctx, vocabulary: ["Rahul"]) == nil
+                   && AIFormatter.shared.takePrepared(tone: .neutral, style: .polish, context: CursorContext(appName: "Other"), vocabulary: ["Rahul"]) == nil
+                   && AIFormatter.shared.takePrepared(tone: .neutral, style: .polish, context: ctx, vocabulary: ["Rahul"]) != nil
+                   && AIFormatter.shared.takePrepared(tone: .neutral, style: .polish, context: ctx, vocabulary: ["Rahul"]) == nil)
+        AIFormatter.shared.prepare(tone: .neutral, style: .literal)
+        AIFormatter.shared.invalidatePrepared()
+        expectTrue("invalidatePrepared clears stale prepared session",
+                   AIFormatter.shared.takePrepared(tone: .neutral, style: .literal) == nil)
         let r = await DictateFormatter.format("Groceries we need milk, eggs, bread, and coffee for the week", tone: .neutral)
         print("   [\(r.path)]\n\(r.text.split(separator: "\n").map { "   " + $0 }.joined(separator: "\n"))")
         expectTrue("AI result is faithful or safely fell back", r.path.hasPrefix("AI") || r.path.hasPrefix("rules"))
         expectTrue("groceries kept", ["milk", "eggs", "bread", "coffee"].allSatisfy { r.text.lowercased().contains($0) })
 
-        let ctx = CursorContext(appName: "Antigravity", windowTitle: "Mini chat", beforeCursor: "Let's check ")
         let rp = await DictateFormatter.format("can this- Capable of working on a Mac and paste in the bar where I type",
                                                tone: .neutral, style: .polish, vocabulary: ["Rahul"], alternatives: ["Wispr Flow"], cursorContext: ctx)
         print("   [polish: \(rp.path)] \(rp.text)")

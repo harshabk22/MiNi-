@@ -47,7 +47,7 @@ public enum NameFixer {
     }
 
     /// Returns the text with mis-heard names corrected, plus the list of changes (for the history tooltip/tests).
-    public static func apply(_ text: String, names vocabulary: [String]) -> (text: String, changes: [String]) {
+    public static func apply(_ text: String, names vocabulary: [String], excluding protectedWords: Set<String> = []) -> (text: String, changes: [String]) {
         let names = vocabulary.filter { $0.count >= 3 && $0.first?.isUppercase == true && !$0.contains(" ") }
         guard !names.isEmpty else { return (text, []) }
         let keyed = names.map { ($0, phoneticKey($0)) }
@@ -57,6 +57,7 @@ public enum NameFixer {
         var out = text
         for m in regex.matches(in: text, range: NSRange(location: 0, length: ns.length)).reversed() {
             let word = ns.substring(with: m.range)
+            if protectedWords.contains(word.lowercased()) { continue }
             if let exact = names.first(where: { $0.caseInsensitiveCompare(word) == .orderedSame }) {
                 if exact != word { out = (out as NSString).replacingCharacters(in: m.range, with: exact) }   // fix casing
                 continue

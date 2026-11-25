@@ -75,7 +75,14 @@ public final class AIFormatter: @unchecked Sendable {
         if !hints.isEmpty {
             parts.append("Spelling hints (only if spoken): \(hints.joined(separator: ", "))")
         }
-        let guesses = alternatives.prefix(4)
+        var guesses: [String] = []
+        var guessChars = 0
+        for alt in alternatives.prefix(3) {
+            let trimmed = String(alt.prefix(100))
+            guard !trimmed.isEmpty, guessChars + trimmed.count <= 280 else { break }
+            guesses.append(trimmed)
+            guessChars += trimmed.count
+        }
         if !guesses.isEmpty {
             parts.append("Speech guesses: \(guesses.joined(separator: " | "))")
         }
@@ -83,22 +90,40 @@ public final class AIFormatter: @unchecked Sendable {
         return parts.joined(separator: "\n")
     }
 
-    private let lock = NSLock()
-    private var prepared: (tone: Tone, style: FormatStyle, session: LanguageModelSession)?
+    static func buildPrompt(text: String, style: FormatStyle, context: CursorContext?,
+                            vocabulary: [String], alternatives: [String]) -> (prefix: String, full: String) {
+        if style == .polish {
+            let prefix = buildPrefix(context: context, vocabulary: vocabulary, alternatives: alternatives)
+            return (prefix, prefix + text)
+        }
+        let names = Vocabulary.spellingHints(from: vocabulary).prefix(25).joined(separator: ", ")
+        let prefix = "<names>\(names)</names>\n<transcript>"
+        return (prefix, prefix + text + "</transcript>")
+    }
 
-    /// Call when a dictation starts: prewarms instructions + prompt prefix while the user is speaking.
+    private let lock = NSLock()
+    private var prepared: (tone: Tone, style: FormatStyle, context: CursorContext?, vocabulary: [String], session: LanguageModelSession)?
+
+    /// Call when a dictation starts: prewarms instructions + exact style prefix while the user is speaking.
     public func prepare(tone: Tone, style: FormatStyle = .polish, context: CursorContext? = nil, vocabulary: [String] = []) {
         guard tone != .code, isAvailable else { return }
         let session = LanguageModelSession(model: systemModel, instructions: Self.instructions(tone, style: style))
-        let prefix = Self.buildPrefix(context: context, vocabulary: vocabulary, alternatives: [])
+        let prefix = Self.buildPrompt(text: "", style: style, context: context, vocabulary: vocabulary, alternatives: []).prefix
         session.prewarm(promptPrefix: Prompt(prefix))
-        lock.withLock { prepared = (tone, style, session) }
+        lock.withLock { prepared = (tone, style, context, vocabulary, session) }
     }
 
-    /// Hand out the prepared session once when tone and style match.
-    public func takePrepared(tone: Tone, style: FormatStyle = .polish) -> LanguageModelSession? {
+    /// Clear any cached prewarmed session so cancelled/older app contexts cannot bleed into the next dictation.
+    public func invalidatePrepared() {
+        lock.withLock { prepared = nil }
+    }
+
+    /// Hand out the prepared session once when tone, style, context, and vocabulary match.
+    public func takePrepared(tone: Tone, style: FormatStyle = .polish,
+                             context: CursorContext? = nil, vocabulary: [String] = []) -> LanguageModelSession? {
         lock.withLock {
-            guard let p = prepared, p.tone == tone, p.style == style else { return nil }
+            guard let p = prepared, p.tone == tone, p.style == style,
+                  p.context == context, p.vocabulary == vocabulary else { return nil }
             prepared = nil
             return p.session
         }
@@ -110,35 +135,55 @@ public final class AIFormatter: @unchecked Sendable {
         LanguageModelSession(model: systemModel, instructions: Self.instructions(.neutral, style: .polish)).prewarm()
     }
 
-    /// Returns cleaned text plus diagnostic status ("ok", "timeout", "unavailable", or error).
+    private final class TimeoutGate<T: Sendable>: @unchecked Sendable {
+        private let lock = NSLock()
+        private var resumed = false
+        private let cont: CheckedContinuation<T, Never>
+        init(_ cont: CheckedContinuation<T, Never>) { self.cont = cont }
+        func resolve(_ value: T) {
+            let first = lock.withLock { () -> Bool in
+                guard !resumed else { return false }
+                resumed = true
+                return true
+            }
+            if first { cont.resume(returning: value) }
+        }
+    }
+
+    private func withTimeout<T: Sendable>(seconds: Double, onTimeout: T,
+                                          operation: @escaping @Sendable () async -> T) async -> T {
+        await withCheckedContinuation { cont in
+            let gate = TimeoutGate(cont)
+            let work = Task {
+                gate.resolve(await operation())
+            }
+            Task {
+                try? await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))
+                work.cancel()
+                gate.resolve(onTimeout)
+            }
+        }
+    }
+
+    /// Returns cleaned text plus diagnostic status ("ok", "timeout", "unavailable", or "error").
     public func formatDetailed(_ text: String, tone: Tone, style: FormatStyle = .literal,
                                vocabulary: [String] = [], alternatives: [String] = [],
                                cursorContext: CursorContext? = nil, timeout: Double = 3.0) async -> (text: String?, status: String) {
         guard isAvailable else { return (nil, "unavailable") }
         let wordCount = text.split(whereSeparator: { $0 == " " || $0 == "\n" }).count
         let maxTokens = max(64, wordCount * 2 + 24)
-        let prefix = Self.buildPrefix(context: cursorContext, vocabulary: vocabulary, alternatives: alternatives)
-        let prompt = style == .polish ? prefix + text
-            : "<names>\(Vocabulary.spellingHints(from: vocabulary).prefix(25).joined(separator: ", "))</names>\n<transcript>\(text)</transcript>"
-        return await withTaskGroup(of: (String?, String).self) { group in
-            group.addTask {
-                let session = self.takePrepared(tone: tone, style: style)
-                    ?? LanguageModelSession(model: self.systemModel, instructions: Self.instructions(tone, style: style))
-                let opts = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: maxTokens)
-                do {
-                    let out = try await session.respond(to: prompt, options: opts).content
-                    return (out, "ok")
-                } catch {
-                    return (nil, "error")
-                }
+        let prompt = Self.buildPrompt(text: text, style: style, context: cursorContext,
+                                      vocabulary: vocabulary, alternatives: alternatives).full
+        let session = takePrepared(tone: tone, style: style, context: cursorContext, vocabulary: vocabulary)
+            ?? LanguageModelSession(model: systemModel, instructions: Self.instructions(tone, style: style))
+        let opts = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: maxTokens)
+        return await withTimeout(seconds: timeout, onTimeout: (nil, "timeout")) {
+            do {
+                let out = try await session.respond(to: prompt, options: opts).content
+                return (out, "ok")
+            } catch {
+                return (nil, "error")
             }
-            group.addTask {
-                try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))
-                return (nil, "timeout")
-            }
-            let first = await group.next() ?? (nil, "timeout")
-            group.cancelAll()
-            return first
         }
     }
 
@@ -183,8 +228,11 @@ public enum DictateFormatter {
         if let snippet = Rules.matchSnippet(trimmedFillers, snippets: snippets) {
             return FormatResult(text: snippet, path: "rules (snippet)")
         }
-        let named = NameFixer.apply(raw, names: vocabulary)          // "Rehal" -> "Rahul" (only names that sound alike)
-        let ruled = Rules.apply(named.text, tone: tone, replacements: replacements, snippets: snippets)
+        // Apply explicit user `wrong -> right` rules first so fuzzy phonetic matching never overrides them.
+        let explicitReplaced = Rules.applyReplacements(raw, replacements: replacements)
+        let protectedTargets = Set(replacements.flatMap { Eval.words($0.right) })
+        let named = NameFixer.apply(explicitReplaced, names: vocabulary, excluding: protectedTargets)
+        let ruled = Rules.apply(named.text, tone: tone, replacements: replacements, snippets: [])
         // A list already made by the rules is final; the AI only handles what the rules can't (or polish mode).
         let skipRulesList = style == .literal && ruled.contains("\n1. ")
         guard useAI, !skipRulesList, Rules.needsAI(ruled, tone: tone, style: style) else {
@@ -200,7 +248,7 @@ public enum DictateFormatter {
         let aiClean = polish(ai)
         let ms = Int(Date().timeIntervalSince(t0) * 1000)
         if style == .polish {
-            let guardRes = FactGuard.check(original: ruled, rewritten: aiClean)
+            let guardRes = FactGuard.check(original: ruled, rewritten: aiClean, vocabulary: vocabulary)
             if guardRes.ok {
                 return FormatResult(text: aiClean, path: "AI polish (\(ms) ms)")
             }

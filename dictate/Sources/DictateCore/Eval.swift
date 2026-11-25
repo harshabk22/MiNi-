@@ -8,28 +8,39 @@ public enum Eval {
                         "sixteen": 16, "seventeen": 17, "eighteen": 18, "nineteen": 19]
     static let tens = ["twenty": 20, "thirty": 30, "forty": 40, "fifty": 50, "sixty": 60, "seventy": 70, "eighty": 80, "ninety": 90]
 
-    /// Spoken numbers to digits: "twenty five" -> "25", "one hundred" -> "100", "eleven" -> "11".
+    /// Spoken numbers to digits: "twenty five" -> "25", "one hundred" -> "100", "three thousand" -> "3000", "eleven" -> "11".
     public static func numberize(_ tokens: [String]) -> [String] {
-        var out: [String] = []
+        var base: [String] = []
         var i = 0
         while i < tokens.count {
             let t = tokens[i]
             if let n = tens[t] {
-                if i + 1 < tokens.count, let u = units[tokens[i + 1]], u > 0, u < 10 { out.append(String(n + u)); i += 2; continue }
-                out.append(String(n)); i += 1; continue
+                if i + 1 < tokens.count, let u = units[tokens[i + 1]], u > 0, u < 10 { base.append(String(n + u)); i += 2; continue }
+                base.append(String(n)); i += 1; continue
             }
             if let n = units[t] {
-                if i + 1 < tokens.count, tokens[i + 1] == "hundred" { out.append(String(n * 100)); i += 2; continue }
-                out.append(String(n)); i += 1; continue
+                if i + 1 < tokens.count, tokens[i + 1] == "hundred" { base.append(String(n * 100)); i += 2; continue }
+                base.append(String(n)); i += 1; continue
             }
-            out.append(t); i += 1
+            base.append(t); i += 1
+        }
+        var out: [String] = []
+        i = 0
+        while i < base.count {
+            if let val = Int(base[i]), val > 0, i + 1 < base.count {
+                let scale = base[i + 1]
+                if scale == "thousand" { out.append(String(val * 1_000)); i += 2; continue }
+                if scale == "million" { out.append(String(val * 1_000_000)); i += 2; continue }
+            }
+            out.append(base[i]); i += 1
         }
         return out
     }
 
-    /// Lowercased words without punctuation, spoken numbers as digits ("twenty-five" -> "25").
+    /// Lowercased words without punctuation, spoken and comma-grouped numbers normalized ("$3,000" -> "3000", "twenty-five" -> "25").
     public static func words(_ s: String) -> [String] {
-        let raw = s.lowercased().replacingOccurrences(of: "’", with: "'")
+        let grouped = s.replacingOccurrences(of: "(?<=\\d),(?=\\d{3}\\b)", with: "", options: .regularExpression)
+        let raw = grouped.lowercased().replacingOccurrences(of: "’", with: "'")
             .components(separatedBy: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "'")).inverted)
             .map { $0.trimmingCharacters(in: CharacterSet(charactersIn: "'")) }
             .filter { !$0.isEmpty }

@@ -44,4 +44,7 @@ public enum KeyPolicy {
         let wanted: UInt64 = 0x40000 | 0x100000                        // Control + Command
         return (flags & modMask) == wanted
     }
+
+    /// Tag stamped onto synthetic CGEvent paste/typing events so Mini Dictate's own tap never treats them as user keys.
+    public static let syntheticEventTag: Int64 = 0x4D44_4943
 }

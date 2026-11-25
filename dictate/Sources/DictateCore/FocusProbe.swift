@@ -38,6 +38,7 @@ public enum FocusProbe {
     /// Enable Electron/Chromium accessibility at most once per process instead of poking it on every dictation.
     private static func prepareAppElement(_ pid: pid_t) -> AXUIElement {
         let appElement = AXUIElementCreateApplication(pid)
+        guard pid > 0 else { return appElement }
         AXUIElementSetMessagingTimeout(appElement, 0.20)
         let needsEnable = axLock.withLock { manualAXPids.insert(pid).inserted }
         if needsEnable {
@@ -46,17 +47,24 @@ public enum FocusProbe {
         return appElement
     }
 
+    /// True if an Accessibility element identifies as a password / secure field by role or subrole.
+    public static func isSecureRole(_ role: String, subrole: String) -> Bool {
+        role == "AXSecureTextField" || subrole == (kAXSecureTextFieldSubrole as String)
+    }
+
     private static func isEditableElement(_ element: AXUIElement) -> (editable: Bool, secure: Bool, role: String) {
         AXUIElementSetMessagingTimeout(element, 0.20)
         let role = string(element, kAXRoleAttribute) ?? "?"
         let subrole = string(element, kAXSubroleAttribute) ?? ""
-        let secure = subrole == (kAXSecureTextFieldSubrole as String)
+        if isSecureRole(role, subrole: subrole) {
+            return (false, true, role)   // Never query value or selected text range on password fields
+        }
         var settable: DarwinBoolean = false
         AXUIElementIsAttributeSettable(element, kAXValueAttribute as CFString, &settable)
         var range: CFTypeRef?
         let hasCursor = AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &range) == .success
-        let editable = !secure && (textRoles.contains(role) || (hasCursor && settable.boolValue))
-        return (editable, secure, role)
+        let editable = textRoles.contains(role) || (hasCursor && settable.boolValue)
+        return (editable, false, role)
     }
 
     public static func focused(in app: NSRunningApplication?) -> Info {
@@ -104,8 +112,9 @@ public enum FocusProbe {
 
     /// A box you can type into: text area/field (not search, not password) whose text can be changed.
     public static func isTextBox(role: String, subrole: String, valueSettable: Bool) -> Bool {
+        guard !isSecureRole(role, subrole: subrole) else { return false }
         guard ["AXTextArea", "AXTextField", "AXComboBox"].contains(role) else { return false }
-        if subrole == (kAXSecureTextFieldSubrole as String) || subrole == "AXSearchField" { return false }
+        if subrole == "AXSearchField" { return false }
         return valueSettable
     }
 
@@ -162,51 +171,96 @@ public enum FocusProbe {
     public static func sliceBeforeCursor(_ value: String, locationUtf16: Int, maxChars: Int = 200) -> String? {
         guard locationUtf16 > 0, !value.isEmpty, maxChars > 0 else { return nil }
         let clamped = min(locationUtf16, value.utf16.count)
-        guard let endUtf16 = value.utf16.index(value.utf16.startIndex, offsetBy: clamped, limitedBy: value.utf16.endIndex),
-              let endIdx = String.Index(endUtf16, within: value) ?? value.index(value.startIndex, offsetBy: min(clamped, value.count), limitedBy: value.endIndex) else {
+        guard let endUtf16 = value.utf16.index(value.utf16.startIndex, offsetBy: clamped, limitedBy: value.utf16.endIndex) else {
             return nil
         }
+        var pos = endUtf16
+        var idx = String.Index(pos, within: value)
+        while idx == nil && pos > value.utf16.startIndex {
+            pos = value.utf16.index(before: pos)
+            idx = String.Index(pos, within: value)
+        }
+        guard let endIdx = idx else { return nil }
         let prefix = value[..<endIdx]
         let tail = String(prefix.suffix(maxChars))
         return tail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : tail
     }
 
-    /// Read non-sensitive window title and up to `maxChars` before the cursor to guide capitalization and on-screen names.
-    public static func cursorContext(in app: NSRunningApplication?, maxChars: Int = 200) -> CursorContext? {
-        guard AXIsProcessTrusted(), !Paster.isSecureInputActive else { return nil }
-        let target = app ?? NSWorkspace.shared.frontmostApplication
-        guard let target else { return nil }
-        let appName = target.localizedName ?? "App"
-        let appElement = prepareAppElement(target.processIdentifier)
-        var title: String?
-        if let win = element(appElement, kAXFocusedWindowAttribute),
-           let rawTitle = string(win, kAXTitleAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !rawTitle.isEmpty {
-            title = String(rawTitle.prefix(80))
+    /// Build a sanitized `CursorContext` from Accessibility fields, refusing secure inputs and read-only text.
+    public static func contextFromAXData(appName: String, windowTitle: String?, role: String, subrole: String,
+                                         editable: Bool, value: String?, cursorLocationUtf16: Int?,
+                                         secureInputActive: Bool, maxChars: Int = 200) -> CursorContext? {
+        guard !secureInputActive, !isSecureRole(role, subrole: subrole) else { return nil }
+        let cleanTitle = windowTitle.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.flatMap {
+            $0.isEmpty ? nil : String($0.prefix(80))
         }
         var before: String?
-        if let focusedEl = element(appElement, kAXFocusedUIElementAttribute) {
-            AXUIElementSetMessagingTimeout(focusedEl, 0.20)
-            let state = isEditableElement(focusedEl)
-            if !state.secure, let val = string(focusedEl, kAXValueAttribute), !val.isEmpty {
-                var rangeRef: CFTypeRef?
-                var cfRange = CFRange(location: 0, length: 0)
-                if AXUIElementCopyAttributeValue(focusedEl, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
-                   let rangeRef, CFGetTypeID(rangeRef) == AXValueGetTypeID(),
-                   AXValueGetValue(rangeRef as! AXValue, .cfRange, &cfRange),
-                   cfRange.location >= 0 {
-                    before = sliceBeforeCursor(val, locationUtf16: cfRange.location, maxChars: maxChars)
-                } else if val.count <= 4000 {
-                    before = String(val.suffix(maxChars))
-                }
+        if editable, let val = value, !val.isEmpty {
+            if let loc = cursorLocationUtf16, loc >= 0 {
+                before = sliceBeforeCursor(val, locationUtf16: loc, maxChars: maxChars)
+            } else if val.count <= 4000 {
+                let tail = String(val.suffix(maxChars))
+                before = tail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : tail
             }
         }
-        return CursorContext(appName: appName, windowTitle: title, beforeCursor: before)
+        return CursorContext(appName: appName, windowTitle: cleanTitle, beforeCursor: before)
+    }
+
+    /// Single-pass Accessibility snapshot at key-down: captures the editable typing element and non-sensitive context.
+    public static func capturePressSnapshot(in app: NSRunningApplication?, maxChars: Int = 200) -> (element: AXUIElement?, context: CursorContext?) {
+        guard AXIsProcessTrusted(), !Paster.isSecureInputActive else { return (nil, nil) }
+        let target = app ?? NSWorkspace.shared.frontmostApplication
+        guard let target, target.processIdentifier > 0 else { return (nil, nil) }
+        let appName = target.localizedName ?? "App"
+        let appElement = prepareAppElement(target.processIdentifier)
+
+        var capturedEl: AXUIElement?
+        var role = "?"
+        var subrole = ""
+        var editable = false
+        var val: String?
+        var cursorLoc: Int?
+
+        if let focusedEl = element(appElement, kAXFocusedUIElementAttribute) {
+            AXUIElementSetMessagingTimeout(focusedEl, 0.20)
+            role = string(focusedEl, kAXRoleAttribute) ?? "?"
+            subrole = string(focusedEl, kAXSubroleAttribute) ?? ""
+            if isSecureRole(role, subrole: subrole) {
+                return (nil, nil)
+            }
+            var settable: DarwinBoolean = false
+            AXUIElementIsAttributeSettable(focusedEl, kAXValueAttribute as CFString, &settable)
+            var rangeRef: CFTypeRef?
+            var cfRange = CFRange(location: 0, length: 0)
+            let hasRangeAttr = AXUIElementCopyAttributeValue(focusedEl, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success
+            editable = textRoles.contains(role) || (hasRangeAttr && settable.boolValue)
+            if editable {
+                capturedEl = focusedEl
+                if let rangeRef, CFGetTypeID(rangeRef) == AXValueGetTypeID(),
+                   AXValueGetValue(rangeRef as! AXValue, .cfRange, &cfRange), cfRange.location >= 0 {
+                    cursorLoc = cfRange.location
+                }
+                val = string(focusedEl, kAXValueAttribute)
+            }
+        }
+
+        let title = element(appElement, kAXFocusedWindowAttribute).flatMap { string($0, kAXTitleAttribute) }
+        let ctx = contextFromAXData(appName: appName, windowTitle: title, role: role, subrole: subrole,
+                                    editable: editable, value: val, cursorLocationUtf16: cursorLoc,
+                                    secureInputActive: Paster.isSecureInputActive, maxChars: maxChars)
+        return (capturedEl, ctx)
+    }
+
+    /// Read non-sensitive window title and up to `maxChars` before the cursor to guide capitalization and on-screen names.
+    public static func cursorContext(in app: NSRunningApplication?, maxChars: Int = 200) -> CursorContext? {
+        capturePressSnapshot(in: app, maxChars: maxChars).context
     }
 
     /// The text in the focused text box, if the app exposes it (used to confirm a paste really landed).
     public static func focusedValue(in app: NSRunningApplication?) -> String? {
+        guard !Paster.isSecureInputActive else { return nil }
         let pid = app?.processIdentifier ?? NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        guard pid > 0 else { return nil }
         let appElement = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElement, 0.20)
         var ref: CFTypeRef?
@@ -214,7 +268,9 @@ public enum FocusProbe {
               let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
         let element = ref as! AXUIElement
         AXUIElementSetMessagingTimeout(element, 0.20)
-        if string(element, kAXSubroleAttribute) == (kAXSecureTextFieldSubrole as String) { return nil }
+        let role = string(element, kAXRoleAttribute) ?? ""
+        let subrole = string(element, kAXSubroleAttribute) ?? ""
+        if isSecureRole(role, subrole: subrole) { return nil }
         return string(element, kAXValueAttribute)
     }
 

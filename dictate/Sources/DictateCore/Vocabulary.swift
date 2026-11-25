@@ -73,7 +73,8 @@ public enum Vocabulary {
         for rawLine in text.split(separator: "\n") {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             guard !line.isEmpty, !line.hasPrefix("#") else { continue }
-            if let arrow = line.range(of: "->") ?? line.range(of: "→") {
+            let arrows = [line.range(of: "->"), line.range(of: "→")].compactMap { $0 }
+            if let arrow = arrows.min(by: { $0.lowerBound < $1.lowerBound }) {
                 let left = String(line[..<arrow.lowerBound]).trimmingCharacters(in: .whitespaces)
                 let right = String(line[arrow.upperBound...]).trimmingCharacters(in: .whitespaces)
                 guard !left.isEmpty, !right.isEmpty else { continue }
@@ -96,15 +97,18 @@ public enum Vocabulary {
         let combined = parsed.words + namesFromMiniMemory()
         var seen = Set<String>()
         let words = combined.filter { seen.insert($0.lowercased()).inserted }.prefix(100).map { $0 }
-        return RulesSet(words: words, replacements: parsed.replacements, snippets: parsed.snippets)
+        let sortedReps = parsed.replacements.sorted { $0.wrong.count > $1.wrong.count }
+        return RulesSet(words: words, replacements: sortedReps, snippets: parsed.snippets)
     }
 
     public static func load() -> [String] { loadRules().words }
 
-    /// Filter out calendar words and ordinary lowercase English words so LLM spelling hints never hijack greetings.
+    /// Filter out calendar words and single ordinary lowercase English words so LLM spelling hints never hijack greetings.
     public static func spellingHints(from words: [String]) -> [String] {
         words.filter { w in
-            w.count >= 3 && !calendarWords.contains(w.lowercased()) && !NameFixer.englishWords.contains(w.lowercased())
+            let low = w.lowercased()
+            guard w.count >= 3, !calendarWords.contains(low) else { return false }
+            return w.contains(" ") || !NameFixer.englishWords.contains(low)
         }
     }
 
@@ -116,6 +120,7 @@ public enum Vocabulary {
     public static func isLikelyName(_ w: String) -> Bool {
         let l = w.lowercased()
         if calendarWords.contains(l) || NameFixer.englishWords.contains(l) { return false }
+        if l.hasSuffix("ies"), l.count > 4, NameFixer.englishWords.contains(String(l.dropLast(3)) + "y") { return false }
         for suffix in ["ing", "ed", "es", "s"] where l.hasSuffix(suffix) && l.count > suffix.count + 2 {
             let stem = String(l.dropLast(suffix.count))
             if NameFixer.englishWords.contains(stem) || NameFixer.englishWords.contains(stem + "e") { return false }
