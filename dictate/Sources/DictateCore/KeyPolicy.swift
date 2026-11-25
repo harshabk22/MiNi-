@@ -28,9 +28,12 @@ public enum KeyPolicy {
     /// Right ⌥ held, from a flags-changed event (device-specific bit NX_DEVICERALTKEYMASK; left ⌥ is 0x20).
     public static func isRightOptionDown(flags: UInt64) -> Bool { flags & 0x40 != 0 }
 
-    /// macOS sends an Escape by itself the instant 🌐 goes down. Apps (WhatsApp, browsers) react to it — closing a
-    /// chat or dropping the text cursor — so Mini Dictate swallows that one Escape.
-    public static func isAutoEscape(code: Int64, sinceFnDown: TimeInterval) -> Bool {
-        code == escapeKey && sinceFnDown >= 0 && sinceFnDown < 0.25
+    /// macOS sends an Escape by itself the instant 🌐 goes down (sometimes 250–500 ms later if the run loop was busy).
+    /// Apps (WhatsApp, browsers, Electron) react to it — closing a chat or dropping the text cursor — so Mini Dictate
+    /// swallows that one Escape before recording starts.
+    public static func isAutoEscape(code: Int64, sinceFnDown: TimeInterval, keyIsDown: Bool = false, recording: Bool = false) -> Bool {
+        guard code == escapeKey, sinceFnDown >= 0 else { return false }
+        if sinceFnDown < 0.55 { return true }
+        return keyIsDown && !recording && sinceFnDown < 1.0
     }
 }

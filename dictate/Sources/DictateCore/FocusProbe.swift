@@ -19,20 +19,22 @@ public enum FocusProbe {
 
     static let textRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"]
 
-    public static func focused(in app: NSRunningApplication?) -> Info {
-        let pid = app?.processIdentifier ?? NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+    private static let axLock = NSLock()
+    private static var manualAXPids: Set<pid_t> = []
+
+    /// Enable Electron/Chromium accessibility at most once per process instead of poking it on every dictation.
+    private static func prepareAppElement(_ pid: pid_t) -> AXUIElement {
         let appElement = AXUIElementCreateApplication(pid)
-        // Electron/Chromium apps (VS Code, Slack, Discord…) only publish their text fields once asked to.
-        AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-        var ref: CFTypeRef?
-        var err = AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &ref)
-        if err != .success {
-            err = AXUIElementCopyAttributeValue(AXUIElementCreateSystemWide(), kAXFocusedUIElementAttribute as CFString, &ref)
+        AXUIElementSetMessagingTimeout(appElement, 0.20)
+        let needsEnable = axLock.withLock { manualAXPids.insert(pid).inserted }
+        if needsEnable {
+            AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         }
-        guard err == .success, let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else {
-            return Info(editable: false, secure: false, role: "none")
-        }
-        let element = ref as! AXUIElement
+        return appElement
+    }
+
+    private static func isEditableElement(_ element: AXUIElement) -> (editable: Bool, secure: Bool, role: String) {
+        AXUIElementSetMessagingTimeout(element, 0.20)
         let role = string(element, kAXRoleAttribute) ?? "?"
         let subrole = string(element, kAXSubroleAttribute) ?? ""
         let secure = subrole == (kAXSecureTextFieldSubrole as String)
@@ -41,7 +43,50 @@ public enum FocusProbe {
         var range: CFTypeRef?
         let hasCursor = AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &range) == .success
         let editable = !secure && (textRoles.contains(role) || (hasCursor && settable.boolValue))
-        return Info(editable: editable, secure: secure, role: role)
+        return (editable, secure, role)
+    }
+
+    public static func focused(in app: NSRunningApplication?) -> Info {
+        let pid = app?.processIdentifier ?? NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let appElement = prepareAppElement(pid)
+        var ref: CFTypeRef?
+        var err = AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &ref)
+        if err != .success {
+            let sys = AXUIElementCreateSystemWide()
+            AXUIElementSetMessagingTimeout(sys, 0.20)
+            err = AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &ref)
+        }
+        guard err == .success, let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else {
+            return Info(editable: false, secure: false, role: "none")
+        }
+        let state = isEditableElement(ref as! AXUIElement)
+        return Info(editable: state.editable, secure: state.secure, role: state.role)
+    }
+
+    /// Snapshot the currently focused editable element before Fn or a focus glitch moves the cursor off it.
+    public static func captureEditableElement(in app: NSRunningApplication?) -> AXUIElement? {
+        guard AXIsProcessTrusted() else { return nil }
+        let pid = app?.processIdentifier ?? NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        guard pid > 0 else { return nil }
+        let appElement = prepareAppElement(pid)
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &ref) == .success,
+              let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
+        let element = ref as! AXUIElement
+        let state = isEditableElement(element)
+        return state.editable && !state.secure ? element : nil
+    }
+
+    /// Restore keyboard focus to a previously captured typing bar if it dropped onto a container/web area.
+    public static func restoreFocus(to element: AXUIElement, in app: NSRunningApplication?) -> Bool {
+        guard AXIsProcessTrusted(), let app else { return false }
+        var elPid: pid_t = 0
+        AXUIElementGetPid(element, &elPid)
+        guard elPid == app.processIdentifier else { return false }
+        AXUIElementSetMessagingTimeout(element, 0.20)
+        let state = isEditableElement(element)
+        guard state.editable && !state.secure else { return false }
+        return AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
     }
 
     /// A box you can type into: text area/field (not search, not password) whose text can be changed.
@@ -103,10 +148,13 @@ public enum FocusProbe {
     /// The text in the focused text box, if the app exposes it (used to confirm a paste really landed).
     public static func focusedValue(in app: NSRunningApplication?) -> String? {
         let pid = app?.processIdentifier ?? NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let appElement = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appElement, 0.20)
         var ref: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(AXUIElementCreateApplication(pid), kAXFocusedUIElementAttribute as CFString, &ref) == .success,
+        guard AXUIElementCopyAttributeValue(appElement, kAXFocusedUIElementAttribute as CFString, &ref) == .success,
               let ref, CFGetTypeID(ref) == AXUIElementGetTypeID() else { return nil }
         let element = ref as! AXUIElement
+        AXUIElementSetMessagingTimeout(element, 0.20)
         if string(element, kAXSubroleAttribute) == (kAXSecureTextFieldSubrole as String) { return nil }
         return string(element, kAXValueAttribute)
     }

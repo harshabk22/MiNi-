@@ -151,6 +151,7 @@ final class DictateHUD: NSObject {
     // MARK: layout (manual frames: small, predictable, no constraint churn)
 
     private func layoutPill(withCopy: Bool = false) {
+        panel.becomesKeyOnlyIfNeeded = false
         for v in [body, primaryButton, secondaryButton, closeButton] as [NSView] { v.isHidden = true }
         for v in [levels, label, timerLabel] as [NSView] { v.isHidden = false }
         let size = Self.pillSize
@@ -168,6 +169,7 @@ final class DictateHUD: NSObject {
     }
 
     private func layoutCard(title: String, text: String, button: String, second: String?) {
+        panel.becomesKeyOnlyIfNeeded = true
         for v in [levels, timerLabel] as [NSView] { v.isHidden = true }
         for v in [label, body, primaryButton, closeButton] as [NSView] { v.isHidden = false }
         secondaryButton.isHidden = second == nil

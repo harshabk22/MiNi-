@@ -213,56 +213,88 @@ public final class LiveSession: @unchecked Sendable {
     }
 }
 
-/// Live microphone dictation. begin() when Fn goes down (the microphone starts at once, and audio is kept while the
-/// speech model loads), detach() when it comes up, then finish() or cancel() that session.
+/// Live microphone dictation. begin() when Fn goes down (the microphone starts on a high-priority serial queue so the
+/// main run loop / CGEventTap never stalls, and audio is kept while the speech model loads), detach() when it comes up,
+/// then finish() or cancel() that session.
 public final class LiveRecognizer: @unchecked Sendable {
+    private let stateLock = NSLock()
+    private let audioQueue = DispatchQueue(label: "local.mini.dictate.audio", qos: .userInteractive)
     private var engine: AVAudioEngine?               // a fresh one per press: it reads the microphone's CURRENT format
     private var configObserver: NSObjectProtocol?
-    private var current: LiveSession?
-    public var isRunning: Bool { current != nil }
+    private var _current: LiveSession?
+    private var _microphone = "none"
+    private var _lastStartMs = 0
+    public var isRunning: Bool { currentSession != nil }
     /// Called with partial text while you speak (for a live preview).
     public var onPartial: (@Sendable (String) -> Void)?
     /// Microphone loudness 0…1, about 20 times a second (for the level bars in the pop-up).
     public var onLevel: (@Sendable (Float) -> Void)?
     /// The microphone changed while recording (headset unplugged, another app took it, sample rate changed).
     public var onMicrophoneChanged: (@Sendable () -> Void)?
+    /// Asynchronous microphone startup/restart error.
+    public var onAudioError: (@Sendable (Error) -> Void)?
 
     public init() {}
 
-    /// Starts listening right away. Synchronous, so it can't race with detach(). Throws only if the mic can't start.
+    /// Starts listening right away without blocking the main thread. Serialized with detach() on audioQueue so a quick
+    /// release can never leave the microphone running.
     public func begin(vocab: [String], useMicrophone: Bool = true) throws {
         if let old = detach() { Task { await old.cancel() } }
         let session = LiveSession()
-        if useMicrophone {
-            do { try startMicrophone(into: session, preferBuiltIn: true) }
-            catch {
-                // Second chance with the plain system microphone and another fresh engine.
-                stopMicrophone()
-                try startMicrophone(into: session, preferBuiltIn: false)
-            }
-        }
-        current = session
+        stateLock.withLock { _current = session }
         let partial = onPartial
         session.setup = Task { try await session.attachModel(vocab: vocab, partial: partial) }
+        if useMicrophone {
+            let onErr = onAudioError
+            audioQueue.async { [weak self] in
+                guard let self, self.currentSession === session else { return }
+                let t0 = Date()
+                do {
+                    try self.startMicrophone(into: session, preferBuiltIn: true)
+                } catch {
+                    self.stopMicrophone()
+                    do {
+                        guard self.currentSession === session else { return }
+                        try self.startMicrophone(into: session, preferBuiltIn: false)
+                    } catch {
+                        self.stateLock.withLock { self._lastStartMs = Int(Date().timeIntervalSince(t0) * 1000) }
+                        onErr?(error)
+                        return
+                    }
+                }
+                self.stateLock.withLock { self._lastStartMs = Int(Date().timeIntervalSince(t0) * 1000) }
+            }
+        }
     }
 
-    /// Ends the current press: stops the microphone now and hands back its session (nil if none).
+    /// Ends the current press: stops the microphone on audioQueue and hands back its session (nil if none).
     public func detach() -> LiveSession? {
-        stopMicrophone()
-        defer { current = nil }
-        return current
+        let old: LiveSession? = stateLock.withLock {
+            let s = _current
+            _current = nil
+            return s
+        }
+        audioQueue.async { [weak self] in
+            self?.stopMicrophone()
+        }
+        return old
     }
 
     /// The session being recorded (tests and the watchdog read its frame count).
-    public var currentSession: LiveSession? { current }
+    public var currentSession: LiveSession? { stateLock.withLock { _current } }
 
     /// Test hook: audio for the current session, through the same path as the microphone.
-    public func feed(_ buffer: AVAudioPCMBuffer) { current?.feed(buffer) }
+    public func feed(_ buffer: AVAudioPCMBuffer) { currentSession?.feed(buffer) }
 
     /// begin() and wait until the speech model is ready (tests, command-line tool).
     public func start(vocab: [String], useMicrophone: Bool = true) async throws {
         try begin(vocab: vocab, useMicrophone: useMicrophone)
-        try await current?.setup?.value
+        if useMicrophone {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                audioQueue.async { cont.resume() }
+            }
+        }
+        try await currentSession?.setup?.value
     }
 
     /// Stop listening and return the final transcript.
@@ -274,13 +306,20 @@ public final class LiveRecognizer: @unchecked Sendable {
     /// Restart the microphone for the current session, keeping what was already heard. The no-audio watchdog passes
     /// false (plain system microphone as the fallback); a device change passes true (follow the headset setting).
     public func restartMicrophone(preferBuiltIn: Bool) throws {
-        guard let session = current else { return }
-        stopMicrophone()
-        try startMicrophone(into: session, preferBuiltIn: preferBuiltIn)
+        guard let session = currentSession else { return }
+        let onErr = onAudioError
+        audioQueue.async { [weak self] in
+            guard let self, self.currentSession === session else { return }
+            self.stopMicrophone()
+            do { try self.startMicrophone(into: session, preferBuiltIn: preferBuiltIn) }
+            catch { onErr?(error) }
+        }
     }
 
     /// Which microphone the last session used ("built-in", "bluetooth", "other"), for the diagnostics log.
-    public private(set) var microphone = "none"
+    public var microphone: String { stateLock.withLock { _microphone } }
+    /// How many ms the last asynchronous mic startup took on audioQueue.
+    public var lastStartMs: Int { stateLock.withLock { _lastStartMs } }
 
     /// Why these steps, in this order (each one fixed a crash or a silent recording seen in the field):
     /// 1. A NEW AVAudioEngine every press. A reused engine keeps the format from when it was created; after another app,
@@ -301,7 +340,7 @@ public final class LiveRecognizer: @unchecked Sendable {
                                 UInt32(MemoryLayout<AudioDeviceID>.size)) == noErr {
             device = builtIn
         }
-        microphone = AudioDevices.describe(device)
+        stateLock.withLock { _microphone = AudioDevices.describe(device) }
         let format = input.inputFormat(forBus: 0)              // what the hardware delivers right now
         // No microphone access or no input device: macOS reports 0 Hz / 0 channels. Refuse cleanly.
         guard format.sampleRate > 0, format.channelCount > 0 else {

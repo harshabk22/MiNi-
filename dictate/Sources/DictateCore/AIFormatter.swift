@@ -99,14 +99,18 @@ public final class AIFormatter: @unchecked Sendable {
     }
 
     /// Returns nil if unavailable, too slow (timeout), or failed.
-    public func format(_ text: String, tone: Tone, vocabulary: [String] = [], timeout: Double = 5) async -> String? {
+    public func format(_ text: String, tone: Tone, vocabulary: [String] = [], timeout: Double = 3.0) async -> String? {
         guard isAvailable else { return nil }
         return await withTaskGroup(of: String?.self) { group in
             group.addTask {
                 let session = self.takePrepared(tone: tone) ?? LanguageModelSession(instructions: Self.instructions(tone))
                 let names = vocabulary.prefix(40).joined(separator: ", ")
                 let prompt = "<names>\(names)</names>\n<transcript>\(text)</transcript>"
-                return try? await session.respond(to: prompt, options: GenerationOptions(temperature: 0.2)).content
+                do {
+                    return try await session.respond(to: prompt, options: GenerationOptions(temperature: 0.2)).content
+                } catch {
+                    return nil
+                }
             }
             group.addTask {
                 try? await Task.sleep(nanoseconds: UInt64(timeout * 1_000_000_000))

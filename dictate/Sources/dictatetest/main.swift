@@ -148,7 +148,11 @@ expectTrue("Apple Dictation counted only when it actually started during the pre
 expectTrue("right ⌥ down/up from the device flag", KeyPolicy.isRightOptionDown(flags: 0x80040) && !KeyPolicy.isRightOptionDown(flags: 0x80020)
            && !KeyPolicy.isRightOptionDown(flags: 0))
 expectTrue("macOS's automatic Escape right after 🌐 is swallowed", KeyPolicy.isAutoEscape(code: 53, sinceFnDown: 0.05)
-           && !KeyPolicy.isAutoEscape(code: 53, sinceFnDown: 0.6) && !KeyPolicy.isAutoEscape(code: 12, sinceFnDown: 0.05)
+           && KeyPolicy.isAutoEscape(code: 53, sinceFnDown: 0.45)
+           && KeyPolicy.isAutoEscape(code: 53, sinceFnDown: 0.70, keyIsDown: true, recording: false)
+           && !KeyPolicy.isAutoEscape(code: 53, sinceFnDown: 0.70, keyIsDown: true, recording: true)
+           && !KeyPolicy.isAutoEscape(code: 53, sinceFnDown: 0.65)
+           && !KeyPolicy.isAutoEscape(code: 12, sinceFnDown: 0.05)
            && !KeyPolicy.isAutoEscape(code: 53, sinceFnDown: -1))
 
 print("— delivery messages —")
