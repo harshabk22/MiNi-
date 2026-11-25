@@ -213,6 +213,32 @@ expectTrue("search fields, password fields and groups don't", !FocusProbe.isText
            && !FocusProbe.isTextBox(role: "AXTextField", subrole: "AXSecureTextField", valueSettable: true)
            && !FocusProbe.isTextBox(role: "AXGroup", subrole: "", valueSettable: false)
            && !FocusProbe.isTextBox(role: "AXTextArea", subrole: "", valueSettable: false))
+print("— cursor context, typing fallback & persistent history —")
+let longPrefix = String(repeating: "a", count: 250) + " tail"
+expect("cursor slice truncates to 200 chars before cursor",
+       FocusProbe.sliceBeforeCursor(longPrefix, locationUtf16: 255, maxChars: 200) ?? "",
+       String(longPrefix.suffix(200)))
+expectTrue("cursor slice returns nil when empty or at start",
+           FocusProbe.sliceBeforeCursor("hello", locationUtf16: 0, maxChars: 200) == nil)
+let emojiText = "Hi 🚀🚀🚀🚀🚀🚀🚀🚀🚀 end"
+let chunks = Paster.utf16Chunks(emojiText, maxUnits: 10)
+expectTrue("utf16 chunks keep surrogate pairs intact and reassemble",
+           chunks.joined() == emojiText && chunks.allSatisfy { $0.utf16.count <= 10 })
+expectTrue("⌃⌘V matches paste-last shortcut only with Control+Command",
+           KeyPolicy.isPasteLastShortcut(code: 9, flags: 0x140000)
+           && !KeyPolicy.isPasteLastShortcut(code: 9, flags: 0x100000)
+           && !KeyPolicy.isPasteLastShortcut(code: 0, flags: 0x140000))
+let tmpHist = FileManager.default.temporaryDirectory.appendingPathComponent("mini-dictate-hist-test.json")
+try? FileManager.default.removeItem(at: tmpHist)
+let store = HistoryStore(url: tmpHist, maxItems: 30, maxAgeDays: 7)
+var entries: [HistoryEntry] = [
+    HistoryEntry(text: "old", heard: "old", path: "rules", app: "Notes", date: Date().addingTimeInterval(-8 * 86400)),
+]
+store.append(HistoryEntry(text: "fresh", heard: "fresh", path: "AI polish", app: "Mail", date: Date()), to: &entries)
+let reloaded = store.load()
+expectTrue("history persists fresh items and prunes expired ones",
+           reloaded.count == 1 && reloaded.first?.text == "fresh")
+try? FileManager.default.removeItem(at: tmpHist)
 print("— microphone choice —")
 let bt = AudioDevices.bluetoothTransports.first!
 expectTrue("headset input → Mac microphone", MicPolicy.useBuiltIn(defaultTransport: bt, prefer: true, builtInAvailable: true))

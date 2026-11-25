@@ -158,6 +158,52 @@ public enum FocusProbe {
         return found
     }
 
+    /// Extract up to `maxChars` strictly before `locationUtf16` (returns nil when empty or at position 0).
+    public static func sliceBeforeCursor(_ value: String, locationUtf16: Int, maxChars: Int = 200) -> String? {
+        guard locationUtf16 > 0, !value.isEmpty, maxChars > 0 else { return nil }
+        let clamped = min(locationUtf16, value.utf16.count)
+        guard let endUtf16 = value.utf16.index(value.utf16.startIndex, offsetBy: clamped, limitedBy: value.utf16.endIndex),
+              let endIdx = String.Index(endUtf16, within: value) ?? value.index(value.startIndex, offsetBy: min(clamped, value.count), limitedBy: value.endIndex) else {
+            return nil
+        }
+        let prefix = value[..<endIdx]
+        let tail = String(prefix.suffix(maxChars))
+        return tail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : tail
+    }
+
+    /// Read non-sensitive window title and up to `maxChars` before the cursor to guide capitalization and on-screen names.
+    public static func cursorContext(in app: NSRunningApplication?, maxChars: Int = 200) -> CursorContext? {
+        guard AXIsProcessTrusted(), !Paster.isSecureInputActive else { return nil }
+        let target = app ?? NSWorkspace.shared.frontmostApplication
+        guard let target else { return nil }
+        let appName = target.localizedName ?? "App"
+        let appElement = prepareAppElement(target.processIdentifier)
+        var title: String?
+        if let win = element(appElement, kAXFocusedWindowAttribute),
+           let rawTitle = string(win, kAXTitleAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawTitle.isEmpty {
+            title = String(rawTitle.prefix(80))
+        }
+        var before: String?
+        if let focusedEl = element(appElement, kAXFocusedUIElementAttribute) {
+            AXUIElementSetMessagingTimeout(focusedEl, 0.20)
+            let state = isEditableElement(focusedEl)
+            if !state.secure, let val = string(focusedEl, kAXValueAttribute), !val.isEmpty {
+                var rangeRef: CFTypeRef?
+                var cfRange = CFRange(location: 0, length: 0)
+                if AXUIElementCopyAttributeValue(focusedEl, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+                   let rangeRef, CFGetTypeID(rangeRef) == AXValueGetTypeID(),
+                   AXValueGetValue(rangeRef as! AXValue, .cfRange, &cfRange),
+                   cfRange.location >= 0 {
+                    before = sliceBeforeCursor(val, locationUtf16: cfRange.location, maxChars: maxChars)
+                } else if val.count <= 4000 {
+                    before = String(val.suffix(maxChars))
+                }
+            }
+        }
+        return CursorContext(appName: appName, windowTitle: title, beforeCursor: before)
+    }
+
     /// The text in the focused text box, if the app exposes it (used to confirm a paste really landed).
     public static func focusedValue(in app: NSRunningApplication?) -> String? {
         let pid = app?.processIdentifier ?? NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0

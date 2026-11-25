@@ -36,4 +36,12 @@ public enum KeyPolicy {
         if sinceFnDown < 0.55 { return true }
         return keyIsDown && !recording && sinceFnDown < 1.0
     }
+
+    /// Global ⌃⌘V shortcut ("Paste Last Dictation") when no extra modifiers (Option/Shift) are held.
+    public static func isPasteLastShortcut(code: Int64, flags: UInt64) -> Bool {
+        guard code == 9 else { return false }    // kVK_ANSI_V
+        let modMask: UInt64 = 0x20000 | 0x40000 | 0x80000 | 0x100000   // Shift | Control | Option | Command
+        let wanted: UInt64 = 0x40000 | 0x100000                        // Control + Command
+        return (flags & modMask) == wanted
+    }
 }
