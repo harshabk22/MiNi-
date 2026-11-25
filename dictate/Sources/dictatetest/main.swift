@@ -312,6 +312,28 @@ expectTrue("aggregate device description wires private tap with auto-start",
            && !(aggDesc[kAudioAggregateDeviceTapListKey] as? [[String: Any]] ?? []).isEmpty)
 let plistText = (try? String(contentsOf: URL(fileURLWithPath: "/Users/harshavardhanbk/Documents/Mini/dictate/Resources/Info.plist"), encoding: .utf8)) ?? ""
 expectTrue("Info.plist declares NSAudioCaptureUsageDescription", plistText.contains("NSAudioCaptureUsageDescription"))
+print("— call detector & speaker hints —")
+let ignoredSelf = CallDetector.classify(bundleID: "local.mini.dictate", appName: "Mini Dictate", pid: 100, ownPID: 100, windowTitles: ["Zoom Meeting"], isRunningInput: true)
+let zoomCall = CallDetector.classify(bundleID: "us.zoom.xos", appName: "zoom.us", pid: 200, ownPID: 100, windowTitles: [], isRunningInput: true)
+let meetCall = CallDetector.classify(bundleID: "com.google.Chrome.helper", appName: "Google Chrome", pid: 300, ownPID: 100, windowTitles: ["Meet - Weekly Sync"], isRunningInput: true)
+let youtubeNotCall = CallDetector.classify(bundleID: "com.google.Chrome", appName: "Google Chrome", pid: 301, ownPID: 100, windowTitles: ["YouTube - Music Mix"], isRunningInput: true)
+expectTrue("classifies Zoom and Google Meet while ignoring Mini Dictate and non-call browser tabs",
+           ignoredSelf == nil && zoomCall?.bundleID == "us.zoom.xos"
+           && meetCall != nil && youtubeNotCall == nil)
+
+var debouncer = CallDetector.Debouncer(delay: 4.0)
+let tStart = Date(timeIntervalSince1970: 1000)
+expectTrue("debouncer requires 4s continuous active input and respects dismiss",
+           debouncer.step(detected: zoomCall, at: tStart) == nil
+           && debouncer.step(detected: zoomCall, at: tStart.addingTimeInterval(3.9)) == nil
+           && debouncer.step(detected: zoomCall, at: tStart.addingTimeInterval(4.1)) == zoomCall
+           && { debouncer.dismiss(zoomCall!); return debouncer.step(detected: zoomCall, at: tStart.addingTimeInterval(10)) == nil }())
+expect("extracts speaker name from Google Meet live caption",
+       CallDetector.extractSpeakerHint(from: ["You", "Priya Sharma: Let us ship this tomorrow"], ownName: "Harsha") ?? "",
+       "Priya Sharma")
+expect("extracts speaker name from active speaking badge",
+       CallDetector.extractSpeakerHint(from: ["Rahul Verma is speaking", "Muted"], ownName: nil) ?? "",
+       "Rahul Verma")
 let args = CommandLine.arguments
 // --engine dictation: run the speech tests with Apple's DictationTranscriber (in memory only, nothing saved)
 if let i = args.firstIndex(of: "--engine"), i + 1 < args.count { UserDefaults.standard.register(defaults: ["engine": args[i + 1]]) }

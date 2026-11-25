@@ -86,7 +86,18 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     var appleDictationFiredFromKey = false
     var fnUpAt = Date.distantPast      // when the dictation key came up (to spot Escapes macOS sends on release)
     var fnFlagAt = Date.distantPast    // 🌐 down as seen by the keyboard event tap
-    var swallowEscapeUp = false        // the matching key-up of an Escape we swallowed          // microphone running (from the moment Fn goes down, so the first words are kept)
+    var swallowEscapeUp = false        // the matching key-up of an Escape we swallowed
+
+    // meeting note-taker state (0 AI RAM while recording)
+    let meetingRecorder = MeetingRecorder()
+    let callMonitor = CallMonitor()
+    var autoDetectCalls: Bool { UserDefaults.standard.object(forKey: "autoDetectCalls") as? Bool ?? true }
+    var keepMeetingAudio: Bool { UserDefaults.standard.bool(forKey: "keepMeetingAudio") }
+    var meetingTimer: Timer?
+    var meetingAXTimer: Timer?
+    var meetingHints: [SpeakerHint] = []
+    var activeMeetingCall: CallInfo?
+    var renameWindow: RenameSpeakersWindow?
 
     // MARK: launch
 
@@ -123,6 +134,7 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         fnWatcher.onChange = { [weak self] down in if self?.useRightOption == false { self?.fnChanged(down: down) } }
         let hidOK = fnWatcher.start()
         diag("start accessibility=\(AXIsProcessTrusted()) inputMonitoring=\(CGPreflightListenEventAccess()) fnWatcher=\(hidOK) fnSetting=\(FocusProbe.fnKeySystemAction) appleDictation=\(FocusProbe.appleDictationEnabled)")
+        configureMeetings()
         if !permissionsOK { startSetupGuide(); return }
         if UserDefaults.standard.bool(forKey: "justGranted") {
             UserDefaults.standard.set(false, forKey: "justGranted")
@@ -226,8 +238,16 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
 
     func refreshIcon() {
         guard let button = statusItem?.button else { return }
-        button.image = NSImage(systemSymbolName: recording ? "mic.fill" : "mic", accessibilityDescription: "Mini Dictate")
-        button.contentTintColor = recording ? .systemRed : nil
+        if recording {
+            button.image = NSImage(systemSymbolName: "mic.fill", accessibilityDescription: "Mini Dictate Recording")
+            button.contentTintColor = .systemRed
+        } else if meetingRecorder.isRecording {
+            button.image = NSImage(systemSymbolName: "waveform.circle.fill", accessibilityDescription: "Mini Dictate Meeting Notes")
+            button.contentTintColor = .systemOrange
+        } else {
+            button.image = NSImage(systemSymbolName: "mic", accessibilityDescription: "Mini Dictate")
+            button.contentTintColor = nil
+        }
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -239,6 +259,13 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         menu.addItem(withTitle: status, action: nil, keyEquivalent: "")
         if (FocusProbe.fnConflict || appleDictationFiredFromKey) && !useRightOption {
             add(menu, "Turn off macOS's own 🌐 action…", #selector(openKeyboardSettings))
+        }
+        menu.addItem(.separator())
+        if meetingRecorder.isRecording {
+            add(menu, "Stop & Summarize Meeting Notes", #selector(stopMeetingFromMenu))
+        } else {
+            add(menu, "Start Meeting Notes (Call)", #selector(startCallMeetingFromMenu))
+            add(menu, "Start In-Person Room Notes", #selector(startInPersonMeetingFromMenu))
         }
         menu.addItem(.separator())
         let recent = NSMenuItem(title: "Recent", action: nil, keyEquivalent: "")
@@ -256,6 +283,8 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         if useAI && AIFormatter.shared.isAvailable {
             toggle(menu, "Clean rewrite (humanize)", cleanRewrite, #selector(toggleCleanRewrite))
         }
+        toggle(menu, "Auto-detect calls for meeting notes", autoDetectCalls, #selector(toggleAutoDetectCalls))
+        toggle(menu, "Keep temp meeting audio", keepMeetingAudio, #selector(toggleKeepMeetingAudio))
         toggle(menu, "Sounds", sounds, #selector(toggleSounds))
         toggle(menu, "Use Right ⌥ instead of Fn", useRightOption, #selector(toggleTriggerKey))
         toggle(menu, "Use Mac microphone with headsets", UserDefaults.standard.object(forKey: "preferBuiltInMic") as? Bool ?? true,
@@ -282,6 +311,15 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     }
     @objc func toggleAI() { useAI.toggle(); UserDefaults.standard.set(useAI, forKey: "useAI") }
     @objc func toggleCleanRewrite() { cleanRewrite.toggle(); UserDefaults.standard.set(cleanRewrite, forKey: "cleanRewrite") }
+    @objc func toggleAutoDetectCalls() {
+        let next = !autoDetectCalls
+        UserDefaults.standard.set(next, forKey: "autoDetectCalls")
+        if next { callMonitor.start() } else { callMonitor.stop() }
+    }
+    @objc func toggleKeepMeetingAudio() { UserDefaults.standard.set(!keepMeetingAudio, forKey: "keepMeetingAudio") }
+    @objc func startCallMeetingFromMenu() { startMeeting(mode: .call, call: callMonitor.currentActiveCall()) }
+    @objc func startInPersonMeetingFromMenu() { startMeeting(mode: .inPerson, call: nil) }
+    @objc func stopMeetingFromMenu() { stopMeeting() }
     func reloadVocab() {
         let rules = Vocabulary.loadRules()
         vocab = rules.words; replacements = rules.replacements; snippets = rules.snippets
@@ -478,6 +516,7 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         }
         reloadVocab()
         recording = true; handsFree = hf; startedAt = Date()
+        if meetingRecorder.isRecording { meetingRecorder.setPausedForDictation(true) }
         dictationSeq &+= 1
         activeSessionSeq = pressSeq
         targetApp = pendingApp ?? NSWorkspace.shared.frontmostApplication
@@ -581,6 +620,7 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
 
     func cancelRecording() {
         recording = false; handsFree = false; countdown?.invalidate()
+        meetingRecorder.setPausedForDictation(false)
         dictationSeq &+= 1
         pendingApp = nil; pendingFocusElement = nil; savedFocusElement = nil
         pendingCursorContext = nil; savedCursorContext = nil
@@ -622,6 +662,7 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     func finishRecording() {
         guard recording else { return }
         recording = false; handsFree = false; countdown?.invalidate()
+        meetingRecorder.setPausedForDictation(false)
         hud.showWorking()
         let mySeq = dictationSeq
         let runStartedAt = startedAt
@@ -709,5 +750,134 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                             to: &history)
         status = pasted ? "Last: pasted into \(app?.localizedName ?? "app")" : "Last: kept in pop-up"
         diag("result: \(result.path) · app=\(app?.bundleIdentifier ?? "?") · role=\(focus.role) editable=\(focus.editable)\(repaired ? " (cursor moved to text box)" : "") · pasted=\(pasted) (\(pasteOutcome)) · \(String(format: "%.1f", Date().timeIntervalSince(runStartedAt)))s")
+    }
+
+    // MARK: - meetings
+
+    func configureMeetings() {
+        callMonitor.onCallPrompt = { [weak self] call in
+            DispatchQueue.main.async {
+                guard let self, self.autoDetectCalls, !self.meetingRecorder.isRecording, !self.recording else { return }
+                self.hud.showSetup(
+                    "\(call.appName) call detected",
+                    body: "Record local meeting notes on this Mac? No bots join the call.",
+                    button: "Start Notes",
+                    action: { [weak self] in self?.startMeeting(mode: .call, call: call) },
+                    second: ("Dismiss", { [weak self] in self?.callMonitor.dismiss(call); self?.hud.hide() })
+                )
+            }
+        }
+        callMonitor.onCallEnded = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self, self.meetingRecorder.isRecording, self.meetingRecorder.currentSession?.mode == .call else { return }
+                self.stopMeeting()
+            }
+        }
+        meetingRecorder.onTapSilenceDetected = { [weak self] in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                diag("meeting: system audio tap returned silence while call output active")
+                self.hud.showSetup(
+                    "Others' audio is muted by macOS",
+                    body: "Privacy & Security → Screen & System Audio Recording → allow “Mini Dictate” under System Audio Recording Only.",
+                    button: "Open Settings",
+                    action: { [weak self] in self?.open("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") }
+                )
+            }
+        }
+        meetingRecorder.onLevel = { [weak self] l in
+            DispatchQueue.main.async {
+                guard let self, self.meetingRecorder.isRecording, !self.recording else { return }
+                self.hud.updateLevel(l)
+            }
+        }
+        if autoDetectCalls { callMonitor.start() }
+    }
+
+    func startMeeting(mode: MeetingMode, call: CallInfo?) {
+        guard !meetingRecorder.isRecording else { return }
+        guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
+            hud.showSetup("Microphone is off", body: "Privacy & Security → Microphone → switch on “Mini Dictate”.",
+                          button: "Open Settings", action: { [weak self] in
+                              self?.open("x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") })
+            return
+        }
+        let appName = mode == .inPerson ? "In-Person" : (call?.appName ?? "Call")
+        do {
+            _ = try meetingRecorder.start(mode: mode, appName: appName, bundleID: call?.bundleID,
+                                          activeOutputCheck: { [weak monitor = self.callMonitor] in
+                                              monitor?.isCallOutputRunning() ?? false
+                                          })
+        } catch {
+            diag("meeting start failed: \(error.localizedDescription)")
+            hud.showNote("Couldn't start meeting recorder", seconds: 3)
+            return
+        }
+        activeMeetingCall = call
+        meetingHints = []
+        status = "Meeting: \(appName)"
+        refreshIcon()
+        hud.showMeetingRecording(appName: appName, elapsedSeconds: 0) { [weak self] in self?.stopMeeting() }
+
+        let started = Date()
+        meetingTimer?.invalidate()
+        meetingTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard let self, self.meetingRecorder.isRecording else { self?.meetingTimer?.invalidate(); return }
+            let elapsed = Int(Date().timeIntervalSince(started))
+            if !self.recording { self.hud.updateMeetingTimer(elapsedSeconds: elapsed) }
+        }
+
+        meetingAXTimer?.invalidate()
+        if let call {
+            meetingAXTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
+                guard let self, self.meetingRecorder.isRecording else { self?.meetingAXTimer?.invalidate(); return }
+                let pid = call.pid
+                let bundle = call.bundleID
+                let offset = Date().timeIntervalSince(started)
+                Task.detached(priority: .utility) { [weak self] in
+                    let texts = FocusProbe.sampleCallSpeakerTexts(pid: pid)
+                    guard let name = CallDetector.extractSpeakerHint(from: texts, ownName: nil) else { return }
+                    DispatchQueue.main.async {
+                        guard let self, self.meetingRecorder.isRecording else { return }
+                        if self.meetingHints.last?.name != name || (offset - (self.meetingHints.last?.offsetSeconds ?? -9)) >= 1.5 {
+                            self.meetingHints.append(SpeakerHint(offsetSeconds: offset, name: name))
+                            _ = bundle
+                        }
+                    }
+                }
+            }
+        }
+        diag("meeting started mode=\(mode.rawValue) app=\(call?.bundleID ?? "in-person")")
+    }
+
+    func stopMeeting() {
+        meetingTimer?.invalidate(); meetingTimer = nil
+        meetingAXTimer?.invalidate(); meetingAXTimer = nil
+        let hints = meetingHints
+        meetingHints = []
+        activeMeetingCall = nil
+        hud.showMeetingWorking("Saving meeting audio…")
+        status = "Processing meeting…"
+        refreshIcon()
+        Task {
+            let files = await meetingRecorder.stop()
+            await MainActor.run {
+                self.refreshIcon()
+                if let files {
+                    self.handleFinishedMeeting(files: files, hints: hints)
+                } else {
+                    self.status = "Ready"
+                    self.hud.hide()
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func handleFinishedMeeting(files: MeetingSessionFiles, hints: [SpeakerHint]) {
+        diag("meeting stopped duration=\(Int(files.durationSeconds))s hints=\(hints.count)")
+        status = "Ready"
+        hud.showNote("Meeting audio stopped (\(Int(files.durationSeconds))s)", seconds: 2.5)
+        if !keepMeetingAudio { try? FileManager.default.removeItem(at: files.folder) }
     }
 }

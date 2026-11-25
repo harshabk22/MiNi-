@@ -134,6 +134,35 @@ final class DictateHUD: NSObject {
         show()
     }
 
+    /// Compact non-activating pill while a meeting is recording (does not steal focus from the call).
+    func showMeetingRecording(appName: String, elapsedSeconds: Int, onStop: @escaping () -> Void) {
+        hideTimer?.invalidate()
+        currentText = ""
+        primary = onStop
+        secondary = nil
+        label.stringValue = "Meeting (\(appName))"
+        label.textColor = .labelColor
+        timerLabel.stringValue = String(format: "%d:%02d", elapsedSeconds / 60, elapsedSeconds % 60)
+        levels.color = .systemOrange; levels.reset()
+        layoutPill(actionTitle: "Stop")
+        show()
+    }
+
+    func updateMeetingTimer(elapsedSeconds: Int) {
+        guard panel.isVisible else { return }
+        timerLabel.stringValue = String(format: "%d:%02d", elapsedSeconds / 60, elapsedSeconds % 60)
+    }
+
+    func showMeetingWorking(_ statusText: String) {
+        hideTimer?.invalidate()
+        label.stringValue = statusText
+        label.textColor = .secondaryLabelColor
+        timerLabel.stringValue = ""
+        levels.color = .systemBlue; levels.reset()
+        layoutPill()
+        show()
+    }
+
     func hide() { hideTimer?.invalidate(); panel.orderOut(nil) }
 
     // MARK: actions
@@ -150,22 +179,25 @@ final class DictateHUD: NSObject {
 
     // MARK: layout (manual frames: small, predictable, no constraint churn)
 
-    private func layoutPill(withCopy: Bool = false) {
+    private func layoutPill(withCopy: Bool = false, actionTitle: String? = nil) {
         panel.becomesKeyOnlyIfNeeded = false
         for v in [body, primaryButton, secondaryButton, closeButton] as [NSView] { v.isHidden = true }
         for v in [levels, label, timerLabel] as [NSView] { v.isHidden = false }
-        let size = Self.pillSize
+        let buttonTitle = actionTitle ?? (withCopy ? "Copy" : nil)
+        let size = NSSize(width: buttonTitle != nil && timerLabel.stringValue.isEmpty == false ? 340 : Self.pillSize.width,
+                          height: Self.pillSize.height)
         setPanelSize(size)
         bg.layer?.cornerRadius = size.height / 2
-        if withCopy {
-            primaryButton.isHidden = false; primaryButton.title = "Copy"; primaryButton.sizeToFit()
+        if let buttonTitle {
+            primaryButton.isHidden = false; primaryButton.title = buttonTitle; primaryButton.sizeToFit()
             primaryButton.frame.origin = NSPoint(x: size.width - 12 - primaryButton.frame.width,
                                                  y: (size.height - primaryButton.frame.height) / 2)
         }
-        let timerW: CGFloat = withCopy ? primaryButton.frame.width + 4 : (timerLabel.stringValue.isEmpty ? 0 : 38)
+        let btnSpace: CGFloat = buttonTitle != nil ? primaryButton.frame.width + 10 : 0
+        let timerW: CGFloat = timerLabel.stringValue.isEmpty ? 0 : 42
         levels.frame = NSRect(x: 16, y: (size.height - 16) / 2, width: 26, height: 16)
-        label.frame = NSRect(x: 50, y: (size.height - 18) / 2, width: size.width - 50 - 16 - timerW, height: 18)
-        timerLabel.frame = NSRect(x: size.width - 16 - timerW, y: (size.height - 16) / 2, width: timerW, height: 16)
+        label.frame = NSRect(x: 50, y: (size.height - 18) / 2, width: size.width - 50 - 16 - timerW - btnSpace, height: 18)
+        timerLabel.frame = NSRect(x: size.width - 16 - btnSpace - timerW, y: (size.height - 16) / 2, width: timerW, height: 16)
     }
 
     private func layoutCard(title: String, text: String, button: String, second: String?) {
@@ -251,5 +283,96 @@ final class LevelBars: NSView {
             let r = NSRect(x: CGFloat(i) * (w + gap), y: (bounds.height - h) / 2, width: w, height: h)
             NSBezierPath(roundedRect: r, xRadius: 1.5, yRadius: 1.5).fill()
         }
+    }
+}
+
+/// Compact floating window shown post-call when multiple speakers were detected so the user can name them once.
+final class RenameSpeakersWindow: NSObject, NSWindowDelegate {
+    private let window: NSWindow
+    private var fields: [(label: String, field: NSTextField)] = []
+    private let saveSamples = NSButton(checkboxWithTitle: "Save voice samples locally for future calls", target: nil, action: nil)
+    private let onComplete: ([String: String], Bool) -> Void
+    private var completed = false
+
+    init(speakers: [String], onComplete: @escaping (_ mapping: [String: String], _ saveVoiceprints: Bool) -> Void) {
+        self.onComplete = onComplete
+        let rowH: CGFloat = 30
+        let contentH = CGFloat(speakers.count) * rowH + 92
+        let rect = NSRect(x: 0, y: 0, width: 340, height: contentH)
+        window = NSWindow(contentRect: rect, styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        super.init()
+        window.title = "Rename Speakers"
+        window.level = .floating
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        window.center()
+
+        let root = NSView(frame: rect)
+        let titleLbl = NSTextField(labelWithString: "Name the speakers heard in this meeting:")
+        titleLbl.font = .systemFont(ofSize: 12, weight: .medium)
+        titleLbl.frame = NSRect(x: 16, y: contentH - 28, width: 308, height: 18)
+        root.addSubview(titleLbl)
+
+        for (i, spk) in speakers.enumerated() {
+            let y = contentH - 58 - CGFloat(i) * rowH
+            let lbl = NSTextField(labelWithString: "\(spk) →")
+            lbl.frame = NSRect(x: 16, y: y + 3, width: 96, height: 18)
+            let tf = NSTextField(string: spk)
+            tf.placeholderString = "Name (e.g. Priya)"
+            tf.frame = NSRect(x: 116, y: y, width: 208, height: 22)
+            root.addSubview(lbl)
+            root.addSubview(tf)
+            fields.append((spk, tf))
+        }
+
+        saveSamples.state = .on
+        saveSamples.font = .systemFont(ofSize: 11)
+        saveSamples.frame = NSRect(x: 16, y: 38, width: 308, height: 18)
+        root.addSubview(saveSamples)
+
+        let saveBtn = NSButton(title: "Generate Notes", target: self, action: #selector(saveClicked))
+        saveBtn.bezelStyle = .rounded; saveBtn.keyEquivalent = "\r"
+        saveBtn.sizeToFit()
+        saveBtn.frame.origin = NSPoint(x: 324 - saveBtn.frame.width, y: 8)
+
+        let skipBtn = NSButton(title: "Keep Labels", target: self, action: #selector(skipClicked))
+        skipBtn.bezelStyle = .rounded
+        skipBtn.sizeToFit()
+        skipBtn.frame.origin = NSPoint(x: saveBtn.frame.minX - 8 - skipBtn.frame.width, y: 8)
+
+        root.addSubview(skipBtn)
+        root.addSubview(saveBtn)
+        window.contentView = root
+    }
+
+    func show() {
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func saveClicked() {
+        guard !completed else { return }
+        completed = true
+        var map: [String: String] = [:]
+        for item in fields {
+            let clean = item.field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !clean.isEmpty { map[item.label] = clean }
+        }
+        let save = saveSamples.state == .on
+        window.close()
+        onComplete(map, save)
+    }
+
+    @objc private func skipClicked() {
+        guard !completed else { return }
+        completed = true
+        window.close()
+        onComplete([:], false)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard !completed else { return }
+        completed = true
+        onComplete([:], false)
     }
 }

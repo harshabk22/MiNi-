@@ -145,6 +145,55 @@ public enum FocusProbe {
         return (v as! AXUIElement)
     }
 
+    /// Reads window titles for a specific app PID (bounded `0.10 s` timeout, used to identify browser meeting tabs).
+    public static func windowTitles(pid: pid_t) -> [String] {
+        guard AXIsProcessTrusted(), pid > 0 else { return [] }
+        let appEl = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(appEl, 0.10)
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &ref) == .success,
+              let wins = ref as? [AXUIElement] else { return [] }
+        var titles: [String] = []
+        for w in wins.prefix(6) {
+            AXUIElementSetMessagingTimeout(w, 0.10)
+            if let t = string(w, kAXTitleAttribute)?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+                titles.append(t)
+            }
+        }
+        return titles
+    }
+
+    /// Bounded read-only sample of non-secure visible strings in an active call window (captions / speaker tiles).
+    public static func sampleCallSpeakerTexts(pid: pid_t, limit: Int = 80) -> [String] {
+        guard AXIsProcessTrusted(), pid > 0, !Paster.isSecureInputActive else { return [] }
+        let appEl = prepareAppElement(pid)
+        guard let root = element(appEl, kAXFocusedWindowAttribute) else { return [] }
+        var queue = [root]
+        var seen = 0
+        var out: [String] = []
+        let deadline = Date().addingTimeInterval(0.09)
+        while !queue.isEmpty, seen < limit, Date() < deadline {
+            let el = queue.removeFirst()
+            seen += 1
+            AXUIElementSetMessagingTimeout(el, 0.08)
+            let role = string(el, kAXRoleAttribute) ?? ""
+            let subrole = string(el, kAXSubroleAttribute) ?? ""
+            if isSecureRole(role, subrole: subrole) { continue }
+            for attr in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
+                if let s = string(el, attr)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   s.count >= 2, s.count <= 160 {
+                    out.append(s)
+                }
+            }
+            var kids: CFTypeRef?
+            if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &kids) == .success,
+               let arr = kids as? [AXUIElement] {
+                queue.append(contentsOf: arr.prefix(24))
+            }
+        }
+        return out
+    }
+
     static func textBoxes(under root: AXUIElement, limit: Int) -> [AXUIElement] {
         var queue = [root], found: [AXUIElement] = [], seen = 0
         let deadline = Date().addingTimeInterval(0.4)          // never hold up a paste for long
