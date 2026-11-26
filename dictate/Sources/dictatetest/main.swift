@@ -2,6 +2,7 @@ import AVFoundation
 import CoreAudio
 import DictateCore
 import Foundation
+import FoundationModels
 import Speech
 
 // Mini Dictate self-test.  dictatetest            → formatting rules + safety check (instant, offline)
@@ -661,20 +662,20 @@ expect("removeFillers drops fillers mid-sentence cleanly",
 
 let dirtySegs = [
     TimedSegment(start: 1.0, end: 3.5, text: "check Kubernits and wisfer flow", speaker: "Priya", lowConfidence: ["Kubernits", "wisfer", "flow"]),
-    TimedSegment(start: 4.0, end: 6.5, text: "update billing docks and whisper", speaker: "Rahul", lowConfidence: ["docks", "whisper"]),
-    TimedSegment(start: 7.0, end: 9.0, text: "Many people whisper at the docks", speaker: "You", lowConfidence: []),
+    TimedSegment(start: 4.0, end: 6.5, text: "update billing docks and whisper flow and confirm the plane", speaker: "Rahul", lowConfidence: ["docks", "whisper", "plane"]),
+    TimedSegment(start: 7.0, end: 9.0, text: "Many people whisper at the docks near the plane", speaker: "You", lowConfidence: []),
 ]
 let cleanedSegs = MeetingTranscriber.cleanSegments(
     dirtySegs,
-    vocabulary: ["Kubernetes", "Wispr Flow", "billing docs", "Wispr", "Mini"],
+    vocabulary: ["Kubernetes", "Wispr Flow", "billing docs", "plan"],
     replacements: [Vocabulary.Replacement(wrong: "wisfer flow", right: "Wispr Flow")]
 )
 expectTrue("cleanSegments fixes vocab phrases and low-confidence homophones while keeping timestamps/speakers and confident English words",
            cleanedSegs.count == 3
            && cleanedSegs[0].text == "check Kubernetes and Wispr Flow"
            && cleanedSegs[0].start == 1.0 && cleanedSegs[0].end == 3.5 && cleanedSegs[0].speaker == "Priya"
-           && cleanedSegs[1].text == "update billing docs and Wispr"
-           && cleanedSegs[2].text == "Many people whisper at the docks",
+           && cleanedSegs[1].text == "update billing docs and Wispr Flow and confirm the plan"
+           && cleanedSegs[2].text == "Many people whisper at the docks near the plane",
            "got: \(cleanedSegs.map(\.text))")
 
 let cleanedNoRep = MeetingTranscriber.cleanSegments(
@@ -756,6 +757,120 @@ expectTrue("saveMarkdownNote writes unique slugged markdown files into target di
            note1.pathExtension == "md" && note1.lastPathComponent.contains("-zoom")
            && note2 != note1 && FileManager.default.fileExists(atPath: note2.path))
 try? FileManager.default.removeItem(at: tmpMeetings)
+
+let topicBody = MeetingNotesBody(tldr: "T", pointsByPerson: [], decisions: [], actionItems: [], currentTopic: "Webhook Retries")
+expectTrue("MeetingNotesBody supports optional currentTopic", topicBody.currentTopic == "Webhook Retries")
+
+let overlapTestModel = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
+let overlapLines = (1...18).map { "[00:\(String(format: "%02d", $0))] Priya: Reviewed deployment milestone number \($0) covering API schema freezes and retry timeouts." }
+let overlapChunks = await MeetingSummarizer.chunkTranscriptLines(overlapLines, maxTokens: 120, overlapLines: 2, model: overlapTestModel)
+var overlapBoundsOK = overlapChunks.count >= 2
+for (idx, chunk) in overlapChunks.enumerated() {
+    let totalTok = await MeetingSummarizer.countTokens(chunk, model: overlapTestModel)
+    if totalTok > 120 { overlapBoundsOK = false }
+    if idx >= 1 {
+        guard chunk.hasPrefix("[Prior context overlap]\n"),
+              let marker = chunk.range(of: "\n\n[New transcript]\n") else { overlapBoundsOK = false; break }
+        let overlapOnly = String(chunk["[Prior context overlap]\n".endIndex..<marker.lowerBound])
+        let overlapTok = await MeetingSummarizer.countTokens(overlapOnly, model: overlapTestModel)
+        if overlapTok > 40 || overlapTok == 0 { overlapBoundsOK = false }
+    }
+}
+expectTrue("chunkTranscriptLines bounds overlap <=40 tokens and total chunk <=120 tokens across Chunk 2+", overlapBoundsOK, "chunks=\(overlapChunks.count)")
+
+let oversizedTurnLines = [
+    "[00:01] Priya: " + (1...95).map { "milestone\($0)" }.joined(separator: " "),
+    "[00:20] Rahul: Set timeout to 45s across all workers.",
+    "[00:35] Priya: Confirmed ship date is December 3.",
+]
+let oversizedOverlapChunks = await MeetingSummarizer.chunkTranscriptLines(oversizedTurnLines, maxTokens: 120, overlapLines: 2, model: overlapTestModel)
+var oversizedTailOK = oversizedOverlapChunks.count >= 2
+for (idx, chunk) in oversizedOverlapChunks.enumerated() {
+    if await MeetingSummarizer.countTokens(chunk, model: overlapTestModel) > 120 { oversizedTailOK = false }
+    if idx >= 1 {
+        guard chunk.hasPrefix("[Prior context overlap]\n"),
+              let marker = chunk.range(of: "\n\n[New transcript]\n") else { oversizedTailOK = false; break }
+        let overlapOnly = String(chunk["[Prior context overlap]\n".endIndex..<marker.lowerBound])
+        if await MeetingSummarizer.countTokens(overlapOnly, model: overlapTestModel) > 40 { oversizedTailOK = false }
+    }
+}
+expectTrue("chunkTranscriptLines tail-truncates oversized overlap turn to stay within 40/120 token limits", oversizedTailOK)
+
+let verifySource = "[00:05] Priya: Set webhook timeout to 45 seconds before December 3."
+let verifiedNotes = MeetingSummarizer.verifyNotes(
+    MeetingNotesBody(
+        tldr: "Two engineering decisions were made on webhook timeouts.",
+        pointsByPerson: ["Priya: Set timeout to 45s"],
+        decisions: ["Ship before December 3"],
+        actionItems: ["[Priya] → Set timeout to 45s", "[Alexandra] → Check billing"]
+    ),
+    sourceText: verifySource,
+    allowedSpeakers: ["You", "Priya"]
+)
+let rejectedMetricTldr = MeetingSummarizer.verifyNotes(
+    MeetingNotesBody(
+        tldr: "Two engineering decisions saved $50,000 this quarter.",
+        pointsByPerson: ["Priya: Set timeout to 45s"],
+        decisions: [],
+        actionItems: []
+    ),
+    sourceText: verifySource,
+    allowedSpeakers: ["You", "Priya"]
+)
+expectTrue("verifyNotes keeps [Priya], maps invented [Alexandra]->[Unassigned], matches 45s==45 seconds, preserves aggregate-count tldr, rejects $50,000",
+           verifiedNotes.actionItems == ["[Priya] → Set timeout to 45s", "[Unassigned] → Check billing"]
+           && verifiedNotes.tldr == "Two engineering decisions were made on webhook timeouts."
+           && !rejectedMetricTldr.tldr.contains("50,000"))
+
+let mergeChunks = [
+    MeetingNotesBody(
+        tldr: "Part 1",
+        pointsByPerson: ["Priya: Investigate /api/webhook retry timeout"],
+        decisions: ["Freeze API schema today", "Ship release on Dec 1"],
+        actionItems: ["[Priya] → Fix /api/webhook retry timeout"]
+    ),
+    MeetingNotesBody(
+        tldr: "Part 2",
+        pointsByPerson: ["Rahul: Tune worker timeout to 45s"],
+        decisions: ["Actually move release date to Dec 3"],
+        actionItems: ["[Rahul] → Increase worker timeout to 45s"]
+    ),
+]
+let mergeInput = MeetingNotesBody(
+    tldr: "Agreed to freeze API schema and ship Dec 3.",
+    pointsByPerson: ["Priya: Investigate /api/webhook retry timeout"],
+    decisions: ["Move release date to Dec 3"],
+    actionItems: ["[Priya] → Update /api/webhook retry logic"]
+)
+let preservedMerge = MeetingSummarizer.verifyMergePreservation(
+    chunks: mergeChunks,
+    merged: mergeInput,
+    sourceText: "[00:01] Priya: Freeze API schema today. Ship release on Dec 1. Fix /api/webhook retry timeout.\n[00:20] Rahul: Increase worker timeout to 45s. Actually move release date to Dec 3."
+)
+expectTrue("verifyMergePreservation recovers dropped unique items, deduplicates >=0.55 rephrases, and never resurrects superseded Dec 1",
+           preservedMerge.decisions.contains("Freeze API schema today")
+           && preservedMerge.decisions.contains("Move release date to Dec 3")
+           && !preservedMerge.decisions.contains(where: { $0.contains("Dec 1") })
+           && preservedMerge.actionItems.contains("[Rahul] → Increase worker timeout to 45s")
+           && preservedMerge.actionItems.filter({ $0.contains("/api/webhook") }).count == 1,
+           "decisions=\(preservedMerge.decisions) actions=\(preservedMerge.actionItems)")
+
+let topicActionBody = MeetingNotesBody(
+    tldr: "Fixed /api/webhook and worker timeout.",
+    pointsByPerson: ["Priya: Fixed /api/webhook.", "Rahul: Raised timeout."],
+    decisions: ["Raise worker timeout to 45 seconds"],
+    actionItems: ["/api/webhook: Priya → Fix retry handling", "/api/webhook: Priya → Retry handling"]
+)
+let verifiedTopicAction = MeetingSummarizer.verifyMergePreservation(
+    chunks: [],
+    merged: topicActionBody,
+    sourceText: "[00:10] Priya: I will fix /api/webhook retry handling.\n[00:20] Rahul: I will raise the worker timeout to 45 seconds.\n[00:30] You: I will grab lunch after this."
+)
+expectTrue("verifyMergePreservation normalizes topic-prefixed owners, deduplicates same-owner overlap, recovers substantive commitments, and ignores lunch fluff",
+           verifiedTopicAction.actionItems.filter({ $0.hasPrefix("[Priya] → ") && $0.contains("/api/webhook") }).count == 1
+           && verifiedTopicAction.actionItems.contains(where: { $0.hasPrefix("[Rahul] → ") && $0.contains("45 seconds") })
+           && !verifiedTopicAction.actionItems.contains(where: { $0.lowercased().contains("lunch") }),
+           "actions=\(verifiedTopicAction.actionItems)")
 let args = CommandLine.arguments
 // --engine dictation: run the speech tests with Apple's DictationTranscriber (in memory only, nothing saved)
 if let i = args.firstIndex(of: "--engine"), i + 1 < args.count { UserDefaults.standard.register(defaults: ["engine": args[i + 1]]) }
@@ -847,6 +962,44 @@ if args.contains("--ai") {
         )
         expectTrue("MeetingSummarizer produces structured Markdown sections",
                    noteMD.contains("## TL;DR Summary") && noteMD.contains("## Action Items") && noteMD.contains("[00:11] Priya:"))
+
+        let tortureSegs = [
+            TimedSegment(start: 2, end: 4, text: "Can you hear me?", speaker: "You"),
+            TimedSegment(start: 5, end: 8, text: "Yeah, um.", speaker: "Priya"),
+            TimedSegment(start: 10, end: 14, text: "How was your flight? My AirPods died on the plane.", speaker: "Rahul"),
+            TimedSegment(start: 15, end: 18, text: "Let us grab lunch after this.", speaker: "You"),
+            TimedSegment(start: 20, end: 27, text: "On the webhook topic, /api/webhook is returning 402 and 400 errors with code 884a.", speaker: "Priya"),
+            TimedSegment(start: 28, end: 33, text: "I will fix /api/webhook retry handling today.", speaker: "Priya"),
+            TimedSegment(start: 34, end: 36, text: "Okay, cool.", speaker: "You"),
+            TimedSegment(start: 40, end: 47, text: "Our worker calls are hitting 900 milliseconds latency.", speaker: "Rahul"),
+            TimedSegment(start: 48, end: 54, text: "I will raise the worker timeout to 45 seconds.", speaker: "Rahul"),
+            TimedSegment(start: 60, end: 64, text: "Should we target December 1 for the launch?", speaker: "You"),
+            TimedSegment(start: 66, end: 72, text: "No, actually move the launch decision to ship December 3 instead.", speaker: "Priya"),
+            TimedSegment(start: 74, end: 78, text: "Agreed, ship December 3.", speaker: "Rahul"),
+        ]
+        let tortureMD = await MeetingSummarizer.summarizeToMarkdown(
+            segments: tortureSegs,
+            metadata: MeetingNoteMetadata(date: Date(), durationSeconds: 240, appName: "Zoom", mode: .call, speakers: ["You", "Priya", "Rahul"]),
+            useAI: true
+        )
+        let summaryOnly = tortureMD.components(separatedBy: "\n## Transcript").first ?? tortureMD
+        let summaryLow = summaryOnly.lowercased()
+        let decSection = summaryOnly.components(separatedBy: "## Decisions").dropFirst().first?.components(separatedBy: "## Action Items").first ?? ""
+        let actSection = summaryOnly.components(separatedBy: "## Action Items").dropFirst().first ?? ""
+        let priyaOwnsWebhook = actSection.components(separatedBy: "\n").contains {
+            $0.lowercased().contains("priya") && $0.lowercased().contains("/api/webhook")
+        }
+        let rahulOwns45s = actSection.components(separatedBy: "\n").contains {
+            $0.lowercased().contains("rahul") && ($0.lowercased().contains("45s") || $0.lowercased().contains("45 second"))
+        }
+        expectTrue("live 3-topic noisy call preserves 402/884a/400/900, owners [Priya] & [Rahul], Decision December 3, and strips flight/AirPods/lunch fluff",
+                   !summaryLow.contains("flight") && !summaryLow.contains("airpods") && !summaryLow.contains("lunch")
+                   && priyaOwnsWebhook && rahulOwns45s
+                   && (decSection.contains("December 3") || decSection.contains("Dec 3"))
+                   && !decSection.contains("December 1")
+                   && summaryOnly.contains("402") && summaryLow.contains("884a")
+                   && summaryOnly.contains("400") && summaryOnly.contains("900"),
+                   "summaryOnly:\n\(summaryOnly)")
     }
 }
 

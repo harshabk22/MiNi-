@@ -184,16 +184,26 @@ public enum Rules {
         return looseList || runOn || correction || listCues || spokenNumber || unpunctuated || bareList || words > 45
     }
 
-    /// Apply exact phrase replacements (`wrong -> right`) case-insensitively on word boundaries.
-    public static func applyReplacements(_ s: String, replacements: [Vocabulary.Replacement]) -> String {
-        guard !replacements.isEmpty else { return s }
+    /// Apply exact phrase replacements (`wrong -> right`) case-insensitively on word boundaries, returning only matched targets.
+    public static func applyReplacementsWithProtected(_ s: String, replacements: [Vocabulary.Replacement]) -> (text: String, protectedTargets: Set<String>) {
+        guard !replacements.isEmpty else { return (s, []) }
         var t = s
+        var protectedTargets = Set<String>()
         for r in replacements {
             let escaped = NSRegularExpression.escapedPattern(for: r.wrong)
+            let rx = re("\\b\(escaped)\\b")
+            let range = NSRange(t.startIndex..., in: t)
+            guard rx.firstMatch(in: t, range: range) != nil else { continue }
             let safeTarget = NSRegularExpression.escapedTemplate(for: r.right)
-            t = sub(t, "\\b\(escaped)\\b", safeTarget)
+            t = rx.stringByReplacingMatches(in: t, range: range, withTemplate: safeTarget)
+            protectedTargets.formUnion(Eval.words(r.right))
         }
-        return t
+        return (t, protectedTargets)
+    }
+
+    /// Apply exact phrase replacements (`wrong -> right`) case-insensitively on word boundaries.
+    public static func applyReplacements(_ s: String, replacements: [Vocabulary.Replacement]) -> String {
+        applyReplacementsWithProtected(s, replacements: replacements).text
     }
 
     /// Expand a voice snippet only when the entire utterance matches its trigger phrase.

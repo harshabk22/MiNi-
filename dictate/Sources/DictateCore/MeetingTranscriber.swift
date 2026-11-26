@@ -181,159 +181,16 @@ public enum MeetingTranscriber {
         }
     }
 
-    private static let tokenRegex = try! NSRegularExpression(pattern: "[A-Za-z0-9']+")
-
-    private static func isKnownEnglishWord(_ word: String) -> Bool {
-        let l = word.lowercased()
-        if NameFixer.englishWords.contains(l) { return true }
-        if l.hasSuffix("ies"), l.count > 4, NameFixer.englishWords.contains(String(l.dropLast(3)) + "y") { return true }
-        for suffix in ["ing", "ed", "es", "s"] where l.hasSuffix(suffix) && l.count > suffix.count + 2 {
-            let stem = String(l.dropLast(suffix.count))
-            if NameFixer.englishWords.contains(stem) || NameFixer.englishWords.contains(stem + "e") { return true }
-        }
-        return false
-    }
-
-    private static func localPhoneticKey(_ word: String) -> String {
-        let cleaned = word.replacingOccurrences(of: "(?i)\\bwh", with: "w", options: .regularExpression)
-        return NameFixer.phoneticKey(cleaned)
-    }
-
-    /// Repairs multi-word/hyphenated vocabulary phrases and low-confidence homophones without touching confident English words.
-    private static func repairPhrasesAndHomophones(_ text: String, vocabulary: [String],
-                                                   excluding protectedWords: Set<String>,
-                                                   lowConfidence: [String]) -> (text: String, protectedTargets: Set<String>) {
-        guard !vocabulary.isEmpty, !text.isEmpty else { return (text, []) }
-        let ns = text as NSString
-        let matches = tokenRegex.matches(in: text, range: NSRange(location: 0, length: ns.length))
-        guard !matches.isEmpty else { return (text, []) }
-
-        let tokens = matches.map { (text: ns.substring(with: $0.range), range: $0.range) }
-        let lowSet = Set(lowConfidence.map { $0.lowercased() })
-        let entries: [(raw: String, words: [String], compact: String, key: String)] = vocabulary.compactMap { raw in
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard trimmed.count >= 3 else { return nil }
-            let eMatches = tokenRegex.matches(in: trimmed, range: NSRange(location: 0, length: (trimmed as NSString).length))
-            let words = eMatches.map { (trimmed as NSString).substring(with: $0.range) }
-            guard !words.isEmpty else { return nil }
-            let compact = words.joined().lowercased()
-            return (trimmed, words, compact, localPhoneticKey(compact))
-        }.sorted { ($0.raw.count, $0.words.count) > ($1.raw.count, $1.words.count) }
-        guard !entries.isEmpty else { return (text, []) }
-
-        struct SpanReplacement {
-            let startIdx: Int
-            let endIdx: Int
-            let range: NSRange
-            let replacement: String
-            let entryLen: Int
-            let wordCountDelta: Int
-            let similarity: Double
-        }
-
-        var candidates: [SpanReplacement] = []
-        for i in 0..<tokens.count {
-            let maxK = min(3, tokens.count - i)
-            for k in stride(from: maxK, through: 1, by: -1) {
-                let j = i + k - 1
-                var validGap = true
-                var hasHyphen = false
-                for m in i..<j {
-                    let gStart = tokens[m].range.location + tokens[m].range.length
-                    let gLen = tokens[m + 1].range.location - gStart
-                    guard gLen >= 0 else { validGap = false; break }
-                    let gap = ns.substring(with: NSRange(location: gStart, length: gLen))
-                    if !gap.allSatisfy({ $0.isWhitespace || $0 == "-" }) {
-                        validGap = false
-                        break
-                    }
-                    if gap.contains("-") { hasHyphen = true }
-                }
-                guard validGap else { continue }
-
-                let wTokens = (i...j).map { tokens[$0].text }
-                if wTokens.contains(where: { protectedWords.contains($0.lowercased()) }) { continue }
-                let wCompact = wTokens.joined().lowercased()
-                let wKey = localPhoneticKey(wCompact)
-                let hasNonEnglish = wTokens.contains { !isKnownEnglishWord($0) }
-                let hasLowConf = wTokens.contains { lowSet.contains($0.lowercased()) }
-
-                let spanStart = tokens[i].range.location
-                let spanEnd = tokens[j].range.location + tokens[j].range.length
-                let spanRange = NSRange(location: spanStart, length: spanEnd - spanStart)
-                let rawSlice = ns.substring(with: spanRange)
-
-                for entry in entries {
-                    let isExact = (wCompact == entry.compact)
-                    if k == 1 && entry.words.count == 1 {
-                        guard hasLowConf else { continue }
-                        guard wCompact.count >= 4 || !isKnownEnglishWord(wCompact) else { continue }
-                        let sim = NameFixer.similarity(entry.compact, wCompact)
-                        guard (wKey == entry.key && sim >= 0.65) || sim >= 0.72 else { continue }
-                        if rawSlice != entry.raw {
-                            candidates.append(SpanReplacement(startIdx: i, endIdx: j, range: spanRange,
-                                                              replacement: entry.raw, entryLen: entry.raw.count,
-                                                              wordCountDelta: 0, similarity: sim))
-                        }
-                        break
-                    } else {
-                        if k == 1 && entry.words.count > 1 && wCompact.count < 6 { continue }
-                        if k > entry.words.count && !hasHyphen && entry.words.count >= 2 { continue }
-                        if k > 1 && entry.words.count == 1 && !(hasHyphen || wTokens.count <= 2) { continue }
-                        guard isExact || hasNonEnglish || hasLowConf || hasHyphen else { continue }
-                        let sim = NameFixer.similarity(entry.compact, wCompact)
-                        guard (wKey == entry.key && sim >= 0.65) || sim >= 0.72 else { continue }
-                        if rawSlice != entry.raw {
-                            candidates.append(SpanReplacement(startIdx: i, endIdx: j, range: spanRange,
-                                                              replacement: entry.raw, entryLen: entry.raw.count,
-                                                              wordCountDelta: abs(k - entry.words.count), similarity: sim))
-                        }
-                        break
-                    }
-                }
-            }
-        }
-
-        guard !candidates.isEmpty else { return (text, []) }
-        candidates.sort {
-            if $0.entryLen != $1.entryLen { return $0.entryLen > $1.entryLen }
-            if $0.wordCountDelta != $1.wordCountDelta { return $0.wordCountDelta < $1.wordCountDelta }
-            if $0.similarity != $1.similarity { return $0.similarity > $1.similarity }
-            return $0.startIdx < $1.startIdx
-        }
-        var claimed = IndexSet()
-        var chosen: [SpanReplacement] = []
-        for c in candidates {
-            let idxRange = c.startIdx...c.endIdx
-            if idxRange.contains(where: { claimed.contains($0) }) { continue }
-            claimed.insert(integersIn: idxRange)
-            chosen.append(c)
-        }
-        var out = text
-        var newProtected = Set<String>()
-        for c in chosen.sorted(by: { $0.range.location > $1.range.location }) {
-            out = (out as NSString).replacingCharacters(in: c.range, with: c.replacement)
-            for w in Eval.words(c.replacement) { newProtected.insert(w) }
-        }
-        return (out, newProtected)
-    }
-
-    /// Cleans meeting segments: strips fillers, applies exact user replacements, and repairs vocabulary/low-confidence words.
+    /// Cleans meeting segments: strips fillers, applies exact user replacements, and delegates vocabulary/low-confidence repair to NameFixer.
     public static func cleanSegments(_ segments: [TimedSegment], vocabulary: [String],
                                      replacements: [Vocabulary.Replacement]) -> [TimedSegment] {
         let sortedReps = replacements.sorted { $0.wrong.count > $1.wrong.count }
-        let baseProtected = Set(sortedReps.flatMap { Eval.words($0.right) })
         return segments.compactMap { seg in
             var t = cleanSpacing(Rules.removeFillers(seg.text))
             guard t.rangeOfCharacter(from: .alphanumerics) != nil else { return nil }
-            t = Rules.applyReplacements(t, replacements: sortedReps)
-            let (phraseFixed, spanProtected) = repairPhrasesAndHomophones(
-                t,
-                vocabulary: vocabulary,
-                excluding: baseProtected,
-                lowConfidence: seg.lowConfidence
-            )
-            let named = NameFixer.apply(phraseFixed, names: vocabulary, excluding: baseProtected.union(spanProtected))
+            let protectedTargets: Set<String>
+            (t, protectedTargets) = Rules.applyReplacementsWithProtected(t, replacements: sortedReps)
+            let named = NameFixer.apply(t, names: vocabulary, excluding: protectedTargets, lowConfidence: seg.lowConfidence)
             let final = cleanSpacing(named.text)
             guard final.rangeOfCharacter(from: .alphanumerics) != nil else { return nil }
             return TimedSegment(start: seg.start, end: seg.end, text: final,

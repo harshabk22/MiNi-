@@ -22,17 +22,46 @@ public struct MeetingNotesBody: Codable, Equatable, Sendable {
     public var pointsByPerson: [String]
     public var decisions: [String]
     public var actionItems: [String]
+    public var currentTopic: String?
 
-    public init(tldr: String, pointsByPerson: [String], decisions: [String], actionItems: [String]) {
+    public init(tldr: String, pointsByPerson: [String], decisions: [String],
+                actionItems: [String], currentTopic: String? = nil) {
         self.tldr = tldr
         self.pointsByPerson = pointsByPerson
         self.decisions = decisions
         self.actionItems = actionItems
+        self.currentTopic = currentTopic
     }
 }
 
 /// Chunked Apple FoundationModels (8,192-token) meeting summarizer using Guided JSON (zero external models).
 public enum MeetingSummarizer {
+    private static let maxChunkPoints = 8
+    private static let maxChunkDecisions = 5
+    private static let maxChunkActions = 5
+    private static let maxFinalPoints = 14
+    private static let maxFinalDecisions = 12
+    private static let maxFinalActions = 14
+    private static let monthMap: [String: String] = [
+        "jan": "january", "feb": "february", "mar": "march", "apr": "april",
+        "jun": "june", "jul": "july", "aug": "august", "sep": "september",
+        "sept": "september", "oct": "october", "nov": "november", "dec": "december"
+    ]
+    private static let mergeStopWords: Set<String> = [
+        "the", "a", "an", "to", "of", "in", "on", "for", "and", "or", "is", "are",
+        "was", "were", "be", "by", "at", "with", "that", "this", "we", "will", "it",
+        "as", "from", "into", "now", "all", "our", "they", "their", "so", "if"
+    ]
+    private static let speakerLineRegex = try! NSRegularExpression(pattern: "(?m)^\\[\\d{1,2}:\\d{2}(?::\\d{2})?\\]\\s+([^:\\n]{1,40}):")
+    private static let ownerBracketRegex = try! NSRegularExpression(pattern: "^\\[([^\\]]+)\\]\\s*(?:→|->|:)?\\s*(.*)$")
+    private static let ownerPrefixRegex = try! NSRegularExpression(pattern: "^([A-Za-z][A-Za-z0-9 .'-]{0,30})\\s*(?:→|->|:)\\s+(.+)$")
+    private static let aggregateCountRegex = try! NSRegularExpression(
+        pattern: "(?i)(?<![$€£])\\b(?:two|three|four|five|six|seven|eight|nine|ten|several|multiple|[2-9])\\s+(?:[a-z]+\\s+){0,2}?(?:topics?|decisions?|actions?|action items?|items?|points?|issues?|updates?|changes?|areas?|tracks?|speakers?|people|participants?|goals?|priorities|risks?|steps?)\\b"
+    )
+    private static let correctionCueRegex = try! NSRegularExpression(
+        pattern: "(?i)\\b(?:actually|instead|move|moved|push|pushed|change|changed|update|updated|revised|reschedule|rescheduled|replace|replaced)\\b"
+    )
+
     private final class TimeoutGate<T: Sendable>: @unchecked Sendable {
         private let lock = NSLock()
         private var resumed = false
@@ -133,29 +162,125 @@ public enum MeetingSummarizer {
         return out
     }
 
-    public static func chunkTranscriptLines(_ lines: [String], maxTokens: Int = 3500, model: SystemLanguageModel) async -> [String] {
-        let budget = min(maxTokens, max(1200, model.contextSize / 2 - 500))
+    private static func tailTruncateTurn(_ line: String, maxTokens: Int, model: SystemLanguageModel) async -> String {
+        guard maxTokens > 0 else { return "" }
+        if await countTokens(line, model: model) <= maxTokens { return line }
+        var prefix = ""
+        var body = line
+        if let r = line.range(of: "^\\[\\d{1,2}:\\d{2}(?::\\d{2})?\\]\\s+[^:\\n]{1,40}:\\s*", options: .regularExpression) {
+            prefix = String(line[r])
+            body = String(line[r.upperBound...])
+        }
+        let words = body.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        guard !words.isEmpty else { return "" }
+
+        var lo = 1, hi = words.count
+        var best = ""
+        let prefixWithEllipsis = prefix.isEmpty ? "… " : "\(prefix)… "
+        if await countTokens(prefixWithEllipsis + words.last!, model: model) <= maxTokens {
+            while lo <= hi {
+                let mid = (lo + hi) / 2
+                let cand = prefixWithEllipsis + words.suffix(mid).joined(separator: " ")
+                if await countTokens(cand, model: model) <= maxTokens {
+                    best = cand
+                    lo = mid + 1
+                } else {
+                    hi = mid - 1
+                }
+            }
+            return best
+        }
+
+        let allWords = line.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        lo = 1; hi = allWords.count
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            let cand = allWords.suffix(mid).joined(separator: " ")
+            if await countTokens(cand, model: model) <= maxTokens {
+                best = cand
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        return best
+    }
+
+    private static func buildOverlapText(from prevLines: [String], overlapLines: Int, capTokens: Int,
+                                         model: SystemLanguageModel) async -> String {
+        guard overlapLines > 0, capTokens > 0, !prevLines.isEmpty else { return "" }
+        let trailing = Array(prevLines.suffix(overlapLines))
+        let joined = trailing.joined(separator: "\n")
+        if await countTokens(joined, model: model) <= capTokens {
+            return joined
+        }
+        if let last = trailing.last {
+            if await countTokens(last, model: model) <= capTokens {
+                return last
+            }
+            return await tailTruncateTurn(last, maxTokens: capTokens, model: model)
+        }
+        return ""
+    }
+
+    public static func chunkTranscriptLines(_ lines: [String], maxTokens: Int = 1050, overlapLines: Int = 2,
+                                            model: SystemLanguageModel) async -> [String] {
+        let budget = max(1, min(maxTokens, max(1200, model.contextSize / 2 - 500)))
+        let overlapCap = overlapLines > 0 ? min(250, max(budget / 3, 0)) : 0
+        let headerTokens = overlapLines > 0
+            ? await countTokens("[Prior context overlap]\n\n[New transcript]\n", model: model)
+            : 0
+        let lineMax = max(16, budget - (overlapLines > 0 ? overlapCap + headerTokens : 0))
+
         var expanded: [String] = []
         for line in lines {
             let clean = line.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !clean.isEmpty else { continue }
-            expanded.append(contentsOf: await splitOversizedLine(clean, maxTokens: budget) { await countTokens($0, model: model) })
+            expanded.append(contentsOf: await splitOversizedLine(clean, maxTokens: lineMax) { await countTokens($0, model: model) })
         }
+        guard !expanded.isEmpty else { return [] }
+
         var chunks: [String] = []
-        var cur: [String] = []
-        var curTok = 0
+        var prevNewLines: [String] = []
+        var curNewLines: [String] = []
+        var curPrefix = ""
+
+        func startNewChunk(firstLine: String) async {
+            if prevNewLines.isEmpty || overlapLines <= 0 || overlapCap <= 0 {
+                curPrefix = ""
+                curNewLines = [firstLine]
+                return
+            }
+            var overlap = await buildOverlapText(from: prevNewLines, overlapLines: overlapLines, capTokens: overlapCap, model: model)
+            if !overlap.isEmpty {
+                let candidate = "[Prior context overlap]\n\(overlap)\n\n[New transcript]\n\(firstLine)"
+                if await countTokens(candidate, model: model) > budget {
+                    let lineTok = await countTokens(firstLine, model: model)
+                    let avail = max(0, budget - lineTok - headerTokens - 2)
+                    overlap = avail > 0 ? await tailTruncateTurn(overlap, maxTokens: min(overlapCap, avail), model: model) : ""
+                }
+            }
+            curPrefix = overlap.isEmpty ? "" : "[Prior context overlap]\n\(overlap)\n\n[New transcript]\n"
+            curNewLines = [firstLine]
+        }
+
         for line in expanded {
-            let tok = await countTokens(line, model: model)
-            if !cur.isEmpty && curTok + tok > budget {
-                chunks.append(cur.joined(separator: "\n"))
-                cur = [line]
-                curTok = tok
+            if curNewLines.isEmpty {
+                await startNewChunk(firstLine: line)
+                continue
+            }
+            let candidate = curPrefix + (curNewLines + [line]).joined(separator: "\n")
+            if await countTokens(candidate, model: model) > budget {
+                chunks.append(curPrefix + curNewLines.joined(separator: "\n"))
+                prevNewLines = curNewLines
+                await startNewChunk(firstLine: line)
             } else {
-                cur.append(line)
-                curTok += tok + 1
+                curNewLines.append(line)
             }
         }
-        if !cur.isEmpty { chunks.append(cur.joined(separator: "\n")) }
+        if !curNewLines.isEmpty {
+            chunks.append(curPrefix + curNewLines.joined(separator: "\n"))
+        }
         return chunks
     }
 
@@ -196,36 +321,50 @@ public enum MeetingSummarizer {
         return chunks
     }
 
-    private static func notesSchema(name: String = "MeetingNotes") throws -> GenerationSchema {
+    private static func notesSchema(name: String = "MeetingNotes", includeTopic: Bool = true) throws -> GenerationSchema {
         let strArr = DynamicGenerationSchema(arrayOf: DynamicGenerationSchema(type: String.self))
-        let root = DynamicGenerationSchema(
-            name: name,
-            properties: [
-                DynamicGenerationSchema.Property(name: "tldr", description: "1 to 2 concise sentences summarizing the meeting.", schema: DynamicGenerationSchema(type: String.self)),
-                DynamicGenerationSchema.Property(name: "pointsByPerson", description: "Key points prefixed by speaker name, e.g. 'Priya: ...'", schema: strArr),
-                DynamicGenerationSchema.Property(name: "decisions", description: "Concrete decisions made, or empty if none.", schema: strArr),
-                DynamicGenerationSchema.Property(name: "actionItems", description: "Follow-up tasks formatted as '[Owner] → Task', or empty if none.", schema: strArr),
-            ]
-        )
+        var props: [DynamicGenerationSchema.Property] = [
+            DynamicGenerationSchema.Property(name: "tldr", description: "1 to 2 concise sentences summarizing ONLY the new transcript.", schema: DynamicGenerationSchema(type: String.self)),
+            DynamicGenerationSchema.Property(name: "pointsByPerson", description: "Up to 8 key substantive points prefixed by speaker name, e.g. 'Priya: ...'. Skip small talk.", schema: strArr),
+            DynamicGenerationSchema.Property(name: "decisions", description: "Up to 5 concrete decisions agreed in the new transcript, or empty if none.", schema: strArr),
+            DynamicGenerationSchema.Property(name: "actionItems", description: "Up to 5 follow-up tasks strictly starting with '[Owner] → Task' using real speaker names (for example '[Priya] → Fix /api/webhook retry handling'). Never prepend topics or API paths before '[Owner]'. Include every speaker's work commitment ('I will ...'), or empty if none.", schema: strArr),
+        ]
+        if includeTopic {
+            props.append(DynamicGenerationSchema.Property(
+                name: "currentTopic",
+                description: "Short 2-5 word label for the main topic in [New transcript], or empty.",
+                schema: DynamicGenerationSchema(type: String.self),
+                isOptional: true
+            ))
+        }
+        let root = DynamicGenerationSchema(name: name, properties: props)
         return try GenerationSchema(root: root, dependencies: [])
     }
 
     private static let chunkInstructions = """
-        Summarize a meeting transcript chunk accurately using ONLY facts, numbers, and names present in the text.
-        Keep tldr to 1-2 crisp sentences. Format pointsByPerson as "Name: point" and actionItems as "[Owner] → Task".
-        Never invent people, numbers, dates, or action items.
+        Extract dense, zero-fluff engineering and work notes strictly from [New transcript].
+        If [Prior context overlap] is present, use it ONLY to resolve pronouns, names, or ongoing topics — NEVER output points, decisions, or action items that appear only in [Prior context overlap].
+        Ignore off-topic casual chatter, greetings, audio checks, and personal small talk (such as flights, headphones, weather, or lunch).
+        Keep exact error codes, status codes, API paths, metrics, units, and revised dates from [New transcript].
+        Format pointsByPerson as "Name: point" (max 8) and decisions concisely (max 5).
+        Format actionItems strictly starting with "[Owner] → Task" (never put topics or paths before "[Owner]", e.g. write "[Priya] → Fix /api/webhook retry handling"). Record every speaker's concrete work commitment ("I will ...", "I'll ...") in actionItems with that speaker as [Owner], not only in decisions.
+        If a speaker revises an earlier value or date inside [New transcript], keep ONLY the final corrected decision.
+        Never invent people, numbers, dates, paths, or action items.
         """
 
     private static let mergeInstructions = """
-        Merge partial meeting note summaries into one clean final summary without duplicating points or losing any decision,
-        action owner, or number. Format pointsByPerson as "Name: point" and actionItems as "[Owner] → Task".
+        Merge partial meeting note chunks into one cohesive final summary without duplicating points or losing any distinct decision, action owner, API path, error code, metric, or number.
+        If a later chunk revises or supersedes an earlier date or value (such as moving a ship date), keep ONLY the final updated decision and drop the superseded one.
+        Ignore any remaining small talk. Format pointsByPerson as "Name: point" (max 14), decisions concisely (max 12), and actionItems strictly starting with "[Owner] → Task" without topic prefixes before [Owner] (max 14). Keep distinct owners' tasks separate.
+        Write tldr in 1-2 crisp sentences covering the core engineering/business outcomes.
         """
 
     private static func generateStructured(model: SystemLanguageModel, instructions: String,
                                            prompt: String, schema: GenerationSchema,
+                                           maxResponseTokens: Int = 1024,
                                            timeout: Double = 15.0) async -> MeetingNotesBody? {
         let session = LanguageModelSession(model: model, instructions: instructions)
-        let opts = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 1024)
+        let opts = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: maxResponseTokens)
         return await withTimeout(seconds: timeout, onTimeout: nil) {
             do {
                 let res = try await session.respond(to: prompt, schema: schema, options: opts)
@@ -237,25 +376,417 @@ public enum MeetingSummarizer {
         }
     }
 
-    /// Filter out hallucinated numbers not grounded in the source chunk/transcript.
+    private static func extractSpeakersFromTranscript(_ sourceText: String) -> [String] {
+        let ns = sourceText as NSString
+        var out: [String] = []
+        var seen = Set<String>()
+        for m in speakerLineRegex.matches(in: sourceText, range: NSRange(location: 0, length: ns.length)) {
+            let name = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !name.isEmpty, seen.insert(name.lowercased()).inserted else { continue }
+            out.append(name)
+        }
+        return out
+    }
+
+    private static func resolveSpeaker(_ rawOwner: String, allowed: [String]) -> String? {
+        let trimmed = rawOwner.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let low = trimmed.lowercased()
+        if let exact = allowed.first(where: { $0.lowercased() == low }) { return exact }
+        let firstWordMatches = allowed.filter {
+            $0.split(whereSeparator: { $0.isWhitespace }).first?.lowercased() == low
+        }
+        if firstWordMatches.count == 1 { return firstWordMatches[0] }
+        return nil
+    }
+
+    private static func normalizeActionOwners(_ items: [String], allowedSpeakers: [String]) -> [String] {
+        items.map { raw in
+            let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let arrowRange = cleaned.range(of: "→") ?? cleaned.range(of: "->") {
+                let left = String(cleaned[..<arrowRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let task = String(cleaned[arrowRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                let leftNS = left as NSString
+                if let m = ownerBracketRegex.firstMatch(in: left, range: NSRange(location: 0, length: leftNS.length)) {
+                    let inside = leftNS.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let resolved = resolveSpeaker(inside, allowed: allowedSpeakers) ?? "Unassigned"
+                    return task.isEmpty ? "[\(resolved)]" : "[\(resolved)] → \(task)"
+                }
+                if let colon = left.range(of: ":") {
+                    let topicPrefix = String(left[..<colon.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let candOwner = String(left[colon.upperBound...]).trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "[]")))
+                    if resolveSpeaker(topicPrefix, allowed: allowedSpeakers) == nil,
+                       let resolved = resolveSpeaker(candOwner, allowed: allowedSpeakers) {
+                        let combinedTask = topicPrefix.isEmpty ? task : (task.isEmpty ? topicPrefix : "\(topicPrefix): \(task)")
+                        return combinedTask.isEmpty ? "[\(resolved)]" : "[\(resolved)] → \(combinedTask)"
+                    }
+                }
+                if let resolved = resolveSpeaker(left, allowed: allowedSpeakers) {
+                    return task.isEmpty ? "[\(resolved)]" : "[\(resolved)] → \(task)"
+                }
+            }
+            let ns = cleaned as NSString
+            if let m = ownerBracketRegex.firstMatch(in: cleaned, range: NSRange(location: 0, length: ns.length)) {
+                let owner = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                let task = ns.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
+                let resolved = resolveSpeaker(owner, allowed: allowedSpeakers) ?? "Unassigned"
+                return task.isEmpty ? "[\(resolved)]" : "[\(resolved)] → \(task)"
+            }
+            if let m = ownerPrefixRegex.firstMatch(in: cleaned, range: NSRange(location: 0, length: ns.length)) {
+                let owner = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                let task = ns.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if let resolved = resolveSpeaker(owner, allowed: allowedSpeakers) {
+                    return "[\(resolved)] → \(task)"
+                }
+            }
+            return cleaned
+        }
+    }
+
+    /// Filter out hallucinated numbers not grounded in the source chunk/transcript using canonical number normalization.
     static func filterHallucinatedItems(_ items: [String], sourceNums: Set<String>) -> [String] {
         items.filter { item in
-            let itemNums = Set(Eval.words(item).filter { $0.first?.isNumber == true })
+            let itemNums = Set(Eval.canonicalNumbers(item))
             return itemNums.isSubset(of: sourceNums)
         }
     }
 
-    private static func verifyNotes(_ notes: MeetingNotesBody, sourceText: String) -> MeetingNotesBody {
-        let sourceNums = Set(Eval.words(sourceText).filter { $0.first?.isNumber == true })
+    private static func isGroundedTldr(_ tldr: String, sourceNums: Set<String>) -> Bool {
+        let scrubbed = aggregateCountRegex.stringByReplacingMatches(
+            in: tldr,
+            range: NSRange(location: 0, length: (tldr as NSString).length),
+            withTemplate: " "
+        )
+        let tldrNums = Set(Eval.canonicalNumbers(scrubbed))
+        return tldrNums.isSubset(of: sourceNums)
+    }
+
+    public static func verifyNotes(_ notes: MeetingNotesBody, sourceText: String, allowedSpeakers: [String] = []) -> MeetingNotesBody {
+        let sourceNums = Set(Eval.canonicalNumbers(sourceText))
+        let transcriptSpeakers = extractSpeakersFromTranscript(sourceText)
+        var allSpeakers: [String] = []
+        var seenSpk = Set<String>()
+        for s in allowedSpeakers + transcriptSpeakers {
+            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !t.isEmpty, seenSpk.insert(t.lowercased()).inserted else { continue }
+            allSpeakers.append(t)
+        }
         var copy = notes
         copy.pointsByPerson = dedupe(filterHallucinatedItems(copy.pointsByPerson, sourceNums: sourceNums))
         copy.decisions = dedupe(filterHallucinatedItems(copy.decisions, sourceNums: sourceNums))
-        copy.actionItems = dedupe(filterHallucinatedItems(copy.actionItems, sourceNums: sourceNums))
-        let tldrNums = Set(Eval.words(copy.tldr).filter { $0.first?.isNumber == true })
-        if !tldrNums.isSubset(of: sourceNums) {
-            copy.tldr = copy.pointsByPerson.first ?? ""
+        let groundedActions = filterHallucinatedItems(copy.actionItems, sourceNums: sourceNums)
+        copy.actionItems = dedupe(allSpeakers.isEmpty ? groundedActions : normalizeActionOwners(groundedActions, allowedSpeakers: allSpeakers))
+        if !isGroundedTldr(copy.tldr, sourceNums: sourceNums) {
+            copy.tldr = copy.pointsByPerson.first ?? copy.decisions.first ?? ""
         }
         return copy
+    }
+
+    private static func lexicalTokens(_ text: String) -> (all: Set<String>, wordsOnly: Set<String>, numbers: Set<String>, months: Set<String>) {
+        let rawWords = Eval.words(text).map { monthMap[$0] ?? $0 }
+        let nums = Set(Eval.canonicalNumbers(text))
+        var wordsOnly = Set<String>()
+        var months = Set<String>()
+        let monthValues = Set(monthMap.values)
+        for w in rawWords {
+            if monthValues.contains(w) { months.insert(w) }
+            if !nums.contains(w) && w.count > 1 && !mergeStopWords.contains(w) && w.first?.isNumber != true {
+                wordsOnly.insert(w)
+            }
+        }
+        let all = wordsOnly.union(nums)
+        return (all, wordsOnly, nums, months)
+    }
+
+    private static func lexicalOverlap(_ a: String, _ b: String) -> Double {
+        let tokA = lexicalTokens(a).all
+        let tokB = lexicalTokens(b).all
+        guard !tokA.isEmpty, !tokB.isEmpty else { return 0 }
+        let inter = tokA.intersection(tokB).count
+        return Double(inter) / Double(min(tokA.count, tokB.count))
+    }
+
+    private static func isSupersededItem(_ candidate: String, by existing: [String], sourceText: String) -> Bool {
+        let cTok = lexicalTokens(candidate)
+        let hasCueInSource = correctionCueRegex.firstMatch(in: sourceText, range: NSRange(location: 0, length: (sourceText as NSString).length)) != nil
+        for item in existing {
+            let eTok = lexicalTokens(item)
+            if lexicalOverlap(candidate, item) >= 0.55 {
+                return true
+            }
+            if !cTok.numbers.isEmpty && !eTok.numbers.isEmpty && cTok.numbers != eTok.numbers {
+                let sharedWords = cTok.wordsOnly.intersection(eTok.wordsOnly)
+                let sharedMonths = cTok.months.intersection(eTok.months)
+                if !sharedWords.isEmpty {
+                    let wordOverlap = Double(sharedWords.count) / Double(min(max(1, cTok.wordsOnly.count), max(1, eTok.wordsOnly.count)))
+                    if wordOverlap >= 0.50 || (!sharedMonths.isEmpty && hasCueInSource) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    private static func pruneSupersededDecisions(_ decisions: [String], sourceText: String) -> [String] {
+        guard decisions.count > 1 else { return decisions }
+        var kept: [String] = []
+        for idx in decisions.indices.reversed() {
+            let item = decisions[idx]
+            if isSupersededItem(item, by: kept, sourceText: sourceText) {
+                continue
+            }
+            kept.insert(item, at: 0)
+        }
+        return kept
+    }
+
+    private static let commitmentRegex = try! NSRegularExpression(
+        pattern: "(?i)\\b(?:i will|i'll|i am going to|i'm going to)\\s+([^.?!;\\n]{8,140})"
+    )
+
+    private static func isSubstantiveActionClause(_ clause: String) -> Bool {
+        let low = clause.lowercased()
+        let casual = ["lunch", "dinner", "breakfast", "coffee", "flight", "airpods", "weather", "be right back", "talk soon", "hop off", "hang on"]
+        if casual.contains(where: { low.contains($0) }) { return false }
+        let workVerbs = ["fix", "raise", "increase", "update", "deploy", "send", "review", "check", "ship", "add",
+                         "remove", "write", "investigate", "configure", "scale", "test", "handle", "build", "create",
+                         "set", "reduce", "lower", "optimize", "monitor", "restart", "rollback", "document", "schedule"]
+        return clause.contains("/") || clause.contains(where: \.isNumber) || workVerbs.contains(where: { low.contains($0) })
+    }
+
+    private static func actionOwnerAndBody(_ item: String) -> (owner: String, body: String) {
+        let ns = item as NSString
+        if let m = ownerBracketRegex.firstMatch(in: item, range: NSRange(location: 0, length: ns.length)) {
+            return (ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines),
+                    ns.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        return ("", item)
+    }
+
+    private static func recoverSpeakerCommitments(from sourceText: String, into notes: MeetingNotesBody,
+                                                  allowedSpeakers: [String]) -> MeetingNotesBody {
+        guard !allowedSpeakers.isEmpty else { return notes }
+        var copy = notes
+        let lineRx = try! NSRegularExpression(pattern: "^\\[\\d{1,2}:\\d{2}(?::\\d{2})?\\]\\s+([^:\\n]{1,40}):\\s*(.+)$")
+        for rawLine in sourceText.components(separatedBy: "\n") {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            let nsLine = trimmed as NSString
+            guard let lm = lineRx.firstMatch(in: trimmed, range: NSRange(location: 0, length: nsLine.length)) else { continue }
+            let rawSpeaker = nsLine.substring(with: lm.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let owner = resolveSpeaker(rawSpeaker, allowed: allowedSpeakers) else { continue }
+            let text = nsLine.substring(with: lm.range(at: 2))
+            let nsText = text as NSString
+            for m in commitmentRegex.matches(in: text, range: NSRange(location: 0, length: nsText.length)) {
+                let clause = nsText.substring(with: m.range(at: 1))
+                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".,;:")))
+                guard isSubstantiveActionClause(clause) else { continue }
+                let formattedClause = clause.prefix(1).uppercased() + clause.dropFirst()
+                let ownerActions = copy.actionItems.filter {
+                    actionOwnerAndBody($0).owner.caseInsensitiveCompare(owner) == .orderedSame
+                }
+                let alreadyCovered = ownerActions.contains { existing in
+                    let body = actionOwnerAndBody(existing).body
+                    return lexicalOverlap(body, formattedClause) >= 0.45
+                }
+                if !alreadyCovered && copy.actionItems.count < maxFinalActions {
+                    copy.actionItems.append("[\(owner)] → \(formattedClause)")
+                }
+            }
+        }
+        return copy
+    }
+
+    private static func dedupeSameOwnerActions(_ items: [String]) -> [String] {
+        var kept: [String] = []
+        for raw in dedupe(items) {
+            let cur = actionOwnerAndBody(raw)
+            if !cur.owner.isEmpty,
+               let matchIdx = kept.firstIndex(where: { existing in
+                   let ex = actionOwnerAndBody(existing)
+                   return ex.owner.caseInsensitiveCompare(cur.owner) == .orderedSame && lexicalOverlap(ex.body, cur.body) >= 0.65
+               }) {
+                let curTokCount = Eval.canonicalNumbers(cur.body).count + (cur.body.contains("/") ? 2 : 0)
+                let exBody = actionOwnerAndBody(kept[matchIdx]).body
+                let exTokCount = Eval.canonicalNumbers(exBody).count + (exBody.contains("/") ? 2 : 0)
+                if curTokCount > exTokCount || (curTokCount == exTokCount && raw.count > kept[matchIdx].count) {
+                    kept[matchIdx] = raw
+                }
+                continue
+            }
+            kept.append(raw)
+        }
+        return kept
+    }
+
+    public static func verifyMergePreservation(chunks: [MeetingNotesBody], merged: MeetingNotesBody,
+                                               sourceText: String) -> MeetingNotesBody {
+        var result = verifyNotes(merged, sourceText: sourceText)
+        let sourceNums = Set(Eval.canonicalNumbers(sourceText))
+        let transcriptSpeakers = extractSpeakersFromTranscript(sourceText)
+        result.decisions = pruneSupersededDecisions(result.decisions, sourceText: sourceText)
+
+        for (cIdx, chunk) in chunks.enumerated() {
+            let laterChunks = Array(chunks.dropFirst(cIdx + 1))
+            let laterDecisions = laterChunks.flatMap(\.decisions)
+            let laterActions = laterChunks.flatMap(\.actionItems)
+
+            for d in filterHallucinatedItems(chunk.decisions, sourceNums: sourceNums) {
+                let trimmed = d.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                if isSupersededItem(trimmed, by: result.decisions + laterDecisions, sourceText: sourceText) { continue }
+                if result.decisions.count < maxFinalDecisions {
+                    result.decisions.append(trimmed)
+                }
+            }
+
+            let groundedActions = filterHallucinatedItems(chunk.actionItems, sourceNums: sourceNums)
+            let normalizedActions = transcriptSpeakers.isEmpty ? groundedActions : normalizeActionOwners(groundedActions, allowedSpeakers: transcriptSpeakers)
+            for a in normalizedActions {
+                let trimmed = a.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                if isSupersededItem(trimmed, by: result.actionItems + laterActions, sourceText: sourceText) { continue }
+                if result.actionItems.count < maxFinalActions {
+                    result.actionItems.append(trimmed)
+                }
+            }
+
+            for p in filterHallucinatedItems(chunk.pointsByPerson, sourceNums: sourceNums) {
+                let trimmed = p.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { continue }
+                if isSupersededItem(trimmed, by: result.pointsByPerson, sourceText: sourceText) { continue }
+                if result.pointsByPerson.count < maxFinalPoints {
+                    result.pointsByPerson.append(trimmed)
+                }
+            }
+        }
+        result = recoverSpeakerCommitments(from: sourceText, into: result, allowedSpeakers: transcriptSpeakers)
+        return capFinal(result)
+    }
+
+    private static func capChunk(_ notes: MeetingNotesBody) -> MeetingNotesBody {
+        var copy = notes
+        copy.pointsByPerson = Array(dedupe(copy.pointsByPerson).prefix(maxChunkPoints))
+        copy.decisions = Array(dedupe(copy.decisions).prefix(maxChunkDecisions))
+        copy.actionItems = Array(dedupe(copy.actionItems).prefix(maxChunkActions))
+        return copy
+    }
+
+    private static func capFinal(_ notes: MeetingNotesBody) -> MeetingNotesBody {
+        var copy = notes
+        copy.pointsByPerson = Array(dedupe(copy.pointsByPerson).prefix(maxFinalPoints))
+        copy.decisions = Array(dedupe(copy.decisions).prefix(maxFinalDecisions))
+        copy.actionItems = Array(dedupeSameOwnerActions(copy.actionItems).prefix(maxFinalActions))
+        return copy
+    }
+
+    private static func extractNewTranscriptSection(_ chunk: String) -> String {
+        if let r = chunk.range(of: "\n\n[New transcript]\n") {
+            return String(chunk[r.upperBound...])
+        }
+        if let r = chunk.range(of: "[New transcript]\n") {
+            return String(chunk[r.upperBound...])
+        }
+        return chunk
+    }
+
+    private static func extractiveFallback(fromNewTranscriptLines lines: [String], allowedSpeakers: [String]) -> MeetingNotesBody {
+        var points: [String] = []
+        var decisions: [String] = []
+        var actions: [String] = []
+        var firstSubstantive = ""
+
+        for rawLine in lines {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            var who = "Speaker"
+            var text = trimmed
+            if let r = trimmed.range(of: "^\\[\\d{1,2}:\\d{2}(?::\\d{2})?\\]\\s+", options: .regularExpression) {
+                let rest = String(trimmed[r.upperBound...])
+                if let colon = rest.range(of: ": ") {
+                    who = String(rest[..<colon.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    text = String(rest[colon.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
+                } else {
+                    text = rest
+                }
+            }
+            guard !text.isEmpty else { continue }
+            let low = text.lowercased()
+            let hasWorkSignal = text.contains("/") || text.contains(where: \.isNumber)
+                || ["api", "schema", "webhook", "timeout", "latency", "error", "bug", "test", "deploy",
+                    "release", "ship", "decision", "agreed", "freeze", "deadline", "fix", "update", "send"].contains(where: { low.contains($0) })
+            if firstSubstantive.isEmpty && hasWorkSignal { firstSubstantive = text }
+            if hasWorkSignal && points.count < maxChunkPoints {
+                points.append("\(who): \(text)")
+            }
+            if ["agreed", "decided", "decision", "ship ", "freeze", "deadline", "move ", "push "].contains(where: { low.contains($0) })
+                && decisions.count < maxChunkDecisions {
+                decisions.append(text)
+            }
+            if ["i will ", "i'll ", "will fix", "will raise", "will send", "will update", "will check", "need to "].contains(where: { low.contains($0) })
+                && actions.count < maxChunkActions {
+                let owner = resolveSpeaker(who, allowed: allowedSpeakers) ?? who
+                actions.append("[\(owner)] → \(text)")
+            }
+        }
+        if points.isEmpty {
+            for rawLine in lines.prefix(maxChunkPoints) {
+                let rest = rawLine.replacingOccurrences(of: "^\\[\\d{1,2}:\\d{2}(?::\\d{2})?\\]\\s+", with: "", options: .regularExpression)
+                if !rest.isEmpty { points.append(rest) }
+            }
+        }
+        let tldr = firstSubstantive.isEmpty ? (points.first ?? "") : firstSubstantive
+        return verifyNotes(
+            MeetingNotesBody(tldr: tldr, pointsByPerson: points, decisions: decisions, actionItems: actions),
+            sourceText: lines.joined(separator: "\n"),
+            allowedSpeakers: allowedSpeakers
+        )
+    }
+
+    private static func summarizeChunkWithFallback(chunk: String, index: Int, total: Int, priorTopic: String?,
+                                                   metadata: MeetingNoteMetadata, model: SystemLanguageModel,
+                                                   schema: GenerationSchema) async -> MeetingNotesBody {
+        let newText = extractNewTranscriptSection(chunk)
+        let topicHint = (priorTopic?.isEmpty == false) ? "Ongoing topic: \(priorTopic!)\n" : ""
+        let prompt = "Chunk \(index + 1)/\(total) (\(metadata.appName)):\n\(topicHint)\(chunk)"
+        if let part = await generateStructured(model: model, instructions: chunkInstructions, prompt: prompt, schema: schema, maxResponseTokens: 1024) {
+            return capChunk(verifyNotes(part, sourceText: newText, allowedSpeakers: metadata.speakers))
+        }
+
+        let newLines = newText.components(separatedBy: "\n").filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        guard newLines.count >= 2 else {
+            return capChunk(extractiveFallback(fromNewTranscriptLines: newLines, allowedSpeakers: metadata.speakers))
+        }
+
+        let mid = newLines.count / 2
+        let leftLines = Array(newLines[..<mid])
+        let rightLines = Array(newLines[mid...])
+        let leftText = leftLines.joined(separator: "\n")
+        let rightText = rightLines.joined(separator: "\n")
+
+        let leftPrompt = "Chunk \(index + 1)a/\(total) (\(metadata.appName)):\n\(topicHint)[New transcript]\n\(leftText)"
+        let leftPart: MeetingNotesBody = if let p = await generateStructured(model: model, instructions: chunkInstructions, prompt: leftPrompt, schema: schema, maxResponseTokens: 1024) {
+            verifyNotes(p, sourceText: leftText, allowedSpeakers: metadata.speakers)
+        } else {
+            extractiveFallback(fromNewTranscriptLines: leftLines, allowedSpeakers: metadata.speakers)
+        }
+
+        let bridge = leftLines.last.map { "[Prior context overlap]\n\($0)\n\n" } ?? ""
+        let rightPrompt = "Chunk \(index + 1)b/\(total) (\(metadata.appName)):\n\(bridge)[New transcript]\n\(rightText)"
+        let rightPart: MeetingNotesBody = if let p = await generateStructured(model: model, instructions: chunkInstructions, prompt: rightPrompt, schema: schema, maxResponseTokens: 1024) {
+            verifyNotes(p, sourceText: rightText, allowedSpeakers: metadata.speakers)
+        } else {
+            extractiveFallback(fromNewTranscriptLines: rightLines, allowedSpeakers: metadata.speakers)
+        }
+
+        let combined = MeetingNotesBody(
+            tldr: [leftPart.tldr, rightPart.tldr].filter { !$0.isEmpty }.joined(separator: " "),
+            pointsByPerson: leftPart.pointsByPerson + rightPart.pointsByPerson,
+            decisions: leftPart.decisions + rightPart.decisions,
+            actionItems: leftPart.actionItems + rightPart.actionItems,
+            currentTopic: rightPart.currentTopic ?? leftPart.currentTopic
+        )
+        return capChunk(verifyNotes(combined, sourceText: newText, allowedSpeakers: metadata.speakers))
     }
 
     private static func dedupe(_ items: [String]) -> [String] {
@@ -302,7 +833,8 @@ public enum MeetingSummarizer {
                     "Part \(idx + 1): \(c.tldr)\nPoints: \(c.pointsByPerson.joined(separator: "; "))\nDecisions: \(c.decisions.joined(separator: "; "))\nActions: \(c.actionItems.joined(separator: "; "))"
                 }.joined(separator: "\n\n")
                 let merged = await generateStructured(model: model, instructions: mergeInstructions,
-                                                      prompt: "Combine into cohesive final meeting notes:\n\n\(text)", schema: schema)
+                                                      prompt: "Combine into cohesive final meeting notes:\n\n\(text)",
+                                                      schema: schema, maxResponseTokens: 1536)
                     ?? MeetingNotesBody(
                         tldr: batch.map(\.tldr).filter { !$0.isEmpty }.joined(separator: " "),
                         pointsByPerson: batch.flatMap(\.pointsByPerson),
@@ -316,32 +848,44 @@ public enum MeetingSummarizer {
         return round.first
     }
 
-    /// Generates clean YAML Markdown notes using chunked FoundationModels, always preserving full transcript.
+    /// Generates clean YAML Markdown notes using overlapping FoundationModels chunks, always preserving full verbatim transcript.
     public static func summarizeToMarkdown(segments: [TimedSegment], metadata: MeetingNoteMetadata,
                                            useAI: Bool = true) async -> String {
-        let lines = renderTranscriptLines(segments)
-        let fullText = lines.joined(separator: "\n")
+        let lines = MeetingTranscriber.renderSummarizerLines(segments)
+        let rawArchiveText = renderTranscriptLines(segments).joined(separator: "\n")
         let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
         guard useAI, case .available = model.availability, !lines.isEmpty,
-              let schema = try? notesSchema() else {
+              let chunkSchema = try? notesSchema(name: "MeetingNotesChunk", includeTopic: true),
+              let mergeSchema = try? notesSchema(name: "MeetingNotesMerged", includeTopic: false) else {
             return buildMarkdownDocument(metadata: metadata, notes: fallbackNotes(from: segments, metadata: metadata), segments: segments)
         }
 
-        let chunks = await chunkTranscriptLines(lines, maxTokens: 3500, model: model)
+        let chunks = await chunkTranscriptLines(lines, maxTokens: 1050, overlapLines: 2, model: model)
         var chunkSummaries: [MeetingNotesBody] = []
+        var priorTopic: String?
         for (idx, chunk) in chunks.enumerated() {
-            let prompt = "Chunk \(idx + 1)/\(chunks.count) (\(metadata.appName)):\n\(chunk)"
-            if let part = await generateStructured(model: model, instructions: chunkInstructions, prompt: prompt, schema: schema) {
-                chunkSummaries.append(verifyNotes(part, sourceText: chunk))
+            let part = await summarizeChunkWithFallback(
+                chunk: chunk,
+                index: idx,
+                total: chunks.count,
+                priorTopic: priorTopic,
+                metadata: metadata,
+                model: model,
+                schema: chunkSchema
+            )
+            chunkSummaries.append(part)
+            if let topic = part.currentTopic?.trimmingCharacters(in: .whitespacesAndNewlines), !topic.isEmpty {
+                priorTopic = topic
             }
         }
 
         guard !chunkSummaries.isEmpty,
-              let merged = await treeMerge(parts: chunkSummaries, model: model, schema: schema) else {
+              let merged = await treeMerge(parts: chunkSummaries, model: model, schema: mergeSchema) else {
             return buildMarkdownDocument(metadata: metadata, notes: fallbackNotes(from: segments, metadata: metadata), segments: segments)
         }
 
-        var finalNotes = verifyNotes(merged, sourceText: fullText)
+        let verified = verifyNotes(merged, sourceText: rawArchiveText, allowedSpeakers: metadata.speakers)
+        var finalNotes = verifyMergePreservation(chunks: chunkSummaries, merged: verified, sourceText: rawArchiveText)
         if finalNotes.tldr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             finalNotes.tldr = fallbackNotes(from: segments, metadata: metadata).tldr
         }

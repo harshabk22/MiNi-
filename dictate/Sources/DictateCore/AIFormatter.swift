@@ -316,9 +316,8 @@ public enum DictateFormatter {
         if let snippet = Rules.matchSnippet(trimmedFillers, snippets: snippets) {
             return snippet
         }
-        // Apply explicit user `wrong -> right` rules first so fuzzy phonetic matching never overrides them.
-        let explicitReplaced = Rules.applyReplacements(raw, replacements: replacements)
-        let protectedTargets = Set(replacements.flatMap { Eval.words($0.right) })
+        // Apply explicit user `wrong -> right` rules first so only actually rewritten targets are protected from NameFixer.
+        let (explicitReplaced, protectedTargets) = Rules.applyReplacementsWithProtected(raw, replacements: replacements)
         let named = NameFixer.apply(explicitReplaced, names: vocabulary, excluding: protectedTargets, lowConfidence: lowConfidence)
         let allowOrdinalList = !(style == .polish && useAI)
         return Rules.apply(named.text, tone: tone, replacements: replacements, snippets: [], allowOrdinalList: allowOrdinalList)
