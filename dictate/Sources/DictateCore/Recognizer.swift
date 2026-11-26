@@ -4,6 +4,14 @@ import ObjCGuard
 import Foundation
 import Speech
 
+private protocol TranscriberResult {
+    var isFinal: Bool { get }
+    var text: AttributedString { get }
+    var alternatives: [AttributedString] { get }
+}
+extension DictationTranscriber.Result: TranscriberResult {}
+extension SpeechTranscriber.Result: TranscriberResult {}
+
 /// Apple's on-device speech-to-text (SpeechAnalyzer). The model is part of macOS; nothing is downloaded by this app.
 public enum SpeechEngine {
     public static let locale = Locale(identifier: "en-US")
@@ -13,14 +21,44 @@ public enum SpeechEngine {
     /// and the final text would come from it too. Live partials + full-accuracy finals + N-best alternatives instead.
     static func makeTranscriber(live: Bool = false) -> SpeechTranscriber {
         live ? SpeechTranscriber(locale: locale, transcriptionOptions: [],
-                                 reportingOptions: [.volatileResults, .alternativeTranscriptions], attributeOptions: [])
+                                 reportingOptions: [.volatileResults, .alternativeTranscriptions],
+                                 attributeOptions: [.transcriptionConfidence, .audioTimeRange])
              : SpeechTranscriber(locale: locale, transcriptionOptions: [],
-                                 reportingOptions: [.alternativeTranscriptions], attributeOptions: [])
+                                 reportingOptions: [.alternativeTranscriptions],
+                                 attributeOptions: [.transcriptionConfidence, .audioTimeRange])
     }
 
     /// Keep the speech model lingering in OS memory between dictations so subsequent presses start faster.
     public static func analyzerOptions() -> SpeechAnalyzer.Options {
         SpeechAnalyzer.Options(priority: .userInitiated, modelRetention: .lingering)
+    }
+
+    /// Extract unique low-confidence tokens from recognizer runs, trimming whitespace/punctuation and ignoring short noise.
+    public static func extractLowConfidenceWords(runs: [(String, Double?)], threshold: Double = 0.78, limit: Int = 6) -> [String] {
+        guard limit > 0 else { return [] }
+        let trimSet = CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: ".,?!"))
+        var seen = Set<String>()
+        var out: [String] = []
+        for (raw, conf) in runs {
+            guard let conf, conf < threshold else { continue }
+            let trimmed = raw.trimmingCharacters(in: trimSet)
+            guard trimmed.count >= 2, trimmed.contains(where: { $0.isLetter || $0.isNumber }) else { continue }
+            let key = trimmed.lowercased()
+            guard seen.insert(key).inserted else { continue }
+            out.append(trimmed)
+            if out.count >= limit { break }
+        }
+        return out
+    }
+
+    /// Preset for Apple's DictationTranscriber with N-best alternatives, confidence scores, and time ranges.
+    public static func makeDictationPreset(longForm: Bool = false) -> DictationTranscriber.Preset {
+        DictationTranscriber.Preset(
+            contentHints: longForm ? [] : [.shortForm],
+            transcriptionOptions: [.punctuation],
+            reportingOptions: [.volatileResults, .alternativeTranscriptions],
+            attributeOptions: [.transcriptionConfidence, .audioTimeRange]
+        )
     }
 
     /// Deduplicate N-best alternatives against the primary transcript while keeping helpful capitalization/spelling variants.
@@ -44,33 +82,82 @@ public enum SpeechEngine {
     /// uses Apple's DictationTranscriber (same models as macOS Dictation); anything else uses SpeechTranscriber.
     public static var useDictation: Bool { UserDefaults.standard.string(forKey: "engine") == "dictation" }
 
-    /// The live recognizer module and its results as (text, isFinal, alternatives), for whichever engine is selected.
-    /// Falls back to SpeechTranscriber if the dictation model isn't installed (never downloads anything).
-    static func liveModule() async -> (any SpeechModule, AsyncThrowingStream<(String, Bool, [String]), Error>) {
-        if useDictation {
-            let t = DictationTranscriber(locale: locale, contentHints: [.shortForm], transcriptionOptions: [.punctuation],
-                                         reportingOptions: [.volatileResults], attributeOptions: [])
-            let needsInstall = (try? await AssetInventory.assetInstallationRequest(supporting: [t])) != nil
-            if !needsInstall {
-                return (t, AsyncThrowingStream { c in
-                    Task { do {
-                        for try await r in t.results {
-                            c.yield((String(r.text.characters), r.isFinal, r.alternatives.map { String($0.characters) }))
-                        }
-                        c.finish()
-                    } catch { c.finish(throwing: error) } }
-                })
+    /// Resolve a supported, installed English locale for DictationTranscriber without throwing on unsupported locales.
+    public static func resolvedDictationLocale() async -> Locale {
+        var candidates: [Locale] = []
+        if Locale.current.language.languageCode?.identifier == "en" {
+            candidates.append(Locale.current)
+            if let region = Locale.current.region?.identifier {
+                candidates.append(Locale(identifier: "en-\(region)"))
             }
         }
+        candidates.append(locale)
+        let preset = makeDictationPreset(longForm: false)
+        for candidate in candidates {
+            guard let supported = await DictationTranscriber.supportedLocale(equivalentTo: candidate) else { continue }
+            let probe = DictationTranscriber(locale: supported, preset: preset)
+            if await AssetInventory.status(forModules: [probe]) == .installed {
+                return supported
+            }
+        }
+        return await DictationTranscriber.supportedLocale(equivalentTo: locale) ?? locale
+    }
+
+    private static func makeDictationModuleIfInstalled() async -> DictationTranscriber? {
+        let resolved = await resolvedDictationLocale()
+        guard let supported = await DictationTranscriber.supportedLocale(equivalentTo: resolved) else { return nil }
+        let t = DictationTranscriber(locale: supported, preset: makeDictationPreset(longForm: false))
+        guard await AssetInventory.status(forModules: [t]) == .installed else { return nil }
+        return t
+    }
+
+    private static func confidenceRuns(in text: AttributedString) -> [(String, Double?)] {
+        text.runs.map { run in
+            (String(text[run.range].characters), run.transcriptionConfidence)
+        }
+    }
+
+    private static func resultStream<S: AsyncSequence & Sendable>(
+        from results: S
+    ) -> AsyncThrowingStream<(text: String, isFinal: Bool, alternatives: [String], runs: [(String, Double?)]), Error> where S.Element: TranscriberResult {
+        AsyncThrowingStream { c in
+            Task {
+                do {
+                    for try await r in results {
+                        let runs = r.isFinal ? confidenceRuns(in: r.text) : []
+                        c.yield((String(r.text.characters), r.isFinal, r.alternatives.map { String($0.characters) }, runs))
+                    }
+                    c.finish()
+                } catch { c.finish(throwing: error) }
+            }
+        }
+    }
+
+    /// The live recognizer module and its results as (text, isFinal, alternatives, confidenceRuns), for whichever engine is selected.
+    /// Falls back to SpeechTranscriber if the dictation model isn't installed (never downloads anything).
+    static func liveModule() async -> (any SpeechModule, AsyncThrowingStream<(text: String, isFinal: Bool, alternatives: [String], runs: [(String, Double?)]), Error>) {
+        if useDictation, let t = await makeDictationModuleIfInstalled() {
+            return (t, resultStream(from: t.results))
+        }
         let t = makeTranscriber(live: true)
-        return (t, AsyncThrowingStream { c in
-            Task { do {
-                for try await r in t.results {
-                    c.yield((String(r.text.characters), r.isFinal, r.alternatives.map { String($0.characters) }))
-                }
-                c.finish()
-            } catch { c.finish(throwing: error) } }
-        })
+        return (t, resultStream(from: t.results))
+    }
+
+    /// Warm the selected speech model and VAD graph at launch so first dictation has minimal startup delay.
+    public static func prewarmAudioAssets() async {
+        let module: any SpeechModule
+        if useDictation, let t = await makeDictationModuleIfInstalled() {
+            module = t
+        } else {
+            module = makeTranscriber(live: true)
+        }
+        let detector = SpeechDetector(detectionOptions: .init(sensitivityLevel: .medium), reportResults: false)
+        let modules: [any SpeechModule] = [module, detector]
+        let analyzer = SpeechAnalyzer(modules: modules, options: analyzerOptions())
+        if let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: modules) {
+            try? await analyzer.prepareToAnalyze(in: format)
+        }
+        await analyzer.cancelAndFinishNow()
     }
 
     /// Joins recognizer segments so sentences never fuse ("week.Next").
@@ -90,7 +177,8 @@ public enum SpeechEngine {
     public static func transcribe(file url: URL, vocab: [String] = []) async throws -> String {
         let file = try AVAudioFile(forReading: url)
         let transcriber = makeTranscriber()
-        let analyzer = SpeechAnalyzer(modules: [transcriber], options: analyzerOptions())
+        let detector = SpeechDetector(detectionOptions: .init(sensitivityLevel: .medium), reportResults: false)
+        let analyzer = SpeechAnalyzer(modules: [transcriber, detector], options: analyzerOptions())
         try await analyzer.setContext(context(vocab))
         async let text: String = {
             var s = ""
@@ -112,17 +200,22 @@ public final class LiveSession: @unchecked Sendable {
     private let lock = NSLock()                         // the mic callback runs on another thread
     private var continuation: AsyncStream<AnalyzerInput>.Continuation?
     private var converter: AVAudioConverter?
+    private var _inputConverter: AnyObject?
+    private var lastInputFormat: AVAudioFormat?
     private var target: AVAudioFormat?
+    private var closed = false
     private var backlog: [AVAudioPCMBuffer] = []        // audio heard before the speech model was ready
     private var analyzer: SpeechAnalyzer?
-    private var results: Task<(text: String, alternatives: [String]), Error>?
+    private var results: Task<(text: String, alternatives: [String], lowConfidence: [String]), Error>?
     fileprivate var setup: Task<Void, Error>?
 
     fileprivate func attachModel(vocab: [String], partial: (@Sendable (String) -> Void)?) async throws {
         let (module, texts) = await SpeechEngine.liveModule()
-        let analyzer = SpeechAnalyzer(modules: [module], options: SpeechEngine.analyzerOptions())
+        let detector = SpeechDetector(detectionOptions: .init(sensitivityLevel: .medium), reportResults: false)
+        let modules: [any SpeechModule] = [module, detector]
+        let analyzer = SpeechAnalyzer(modules: modules, options: SpeechEngine.analyzerOptions())
         try await analyzer.setContext(SpeechEngine.context(vocab))
-        guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [module]) else {
+        guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: modules) else {
             throw NSError(domain: "MiniDictate", code: 1, userInfo: [NSLocalizedDescriptionKey: "No audio format for speech model"])
         }
         try await analyzer.prepareToAnalyze(in: format)
@@ -130,26 +223,36 @@ public final class LiveSession: @unchecked Sendable {
         results = Task {
             var s = ""
             var alts: [String] = []
-            for try await (text, isFinal, segAlts) in texts {
+            var lowConfRuns: [(String, Double?)] = []
+            for try await (text, isFinal, segAlts, runs) in texts {
                 if isFinal {
                     s = SpeechEngine.join(s, text)
                     let merged = SpeechEngine.mergeAlternatives(segAlts, primary: text, limit: 2)
                     for a in merged where !alts.contains(a) && alts.count < 6 { alts.append(a) }
+                    lowConfRuns.append(contentsOf: runs)
                 } else {
                     partial?(SpeechEngine.join(s, text))
                 }
             }
-            return (s, alts)
+            return (s, alts, SpeechEngine.extractLowConfidenceWords(runs: lowConfRuns))
         }
         self.analyzer = analyzer
         try await analyzer.start(inputSequence: stream)
         // From now on audio goes straight to the model; first send what was heard while it loaded.
-        lock.withLock {
+        let shouldFinish = lock.withLock { () -> Bool in
+            if closed {
+                backlog = []
+                return true
+            }
             target = format
             self.continuation = continuation
             let waiting = backlog; backlog = []
-            for b in waiting { if let c = convertLocked(b) { continuation.yield(AnalyzerInput(buffer: c)) } }
+            for b in waiting {
+                for input in convertInputsLocked(b) { continuation.yield(input) }
+            }
+            return false
         }
+        if shouldFinish { continuation.finish() }
     }
 
     /// Opt-in (`defaults write local.mini.dictate saveClips -bool true`): your recording, kept on this Mac only, so
@@ -196,13 +299,14 @@ public final class LiveSession: @unchecked Sendable {
     /// Audio in. Kept in the backlog until the speech model is ready.
     public func feed(_ buffer: AVAudioPCMBuffer) {
         clipLock.withLock { if let c = _clip { try? c.write(from: buffer) } }
-        lock.withLock { frames += Int(buffer.frameLength) }
         lock.withLock {
+            frames += Int(buffer.frameLength)
+            guard !closed else { return }
             guard let continuation else {
                 if let copy = Self.copy(buffer) { backlog.append(copy) }   // the mic reuses its buffers
                 return
             }
-            if let c = convertLocked(buffer) { continuation.yield(AnalyzerInput(buffer: c)) }
+            for input in convertInputsLocked(buffer) { continuation.yield(input) }
         }
     }
 
@@ -220,43 +324,146 @@ public final class LiveSession: @unchecked Sendable {
         return out
     }
 
-    private func convertLocked(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
-        guard let target else { return nil }
-        if buffer.format == target { return buffer }
-        if converter == nil || converter?.inputFormat != buffer.format { converter = AVAudioConverter(from: buffer.format, to: target) }
-        guard let converter else { return nil }
-        let ratio = target.sampleRate / buffer.format.sampleRate
-        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 32
-        guard let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return nil }
+    private func convertInputsLocked(_ buffer: AVAudioPCMBuffer) -> [AnalyzerInput] {
+        guard let target else { return [] }
+        if #available(macOS 27.0, *), target.commonFormat == .pcmFormatInt16 {
+            var out: [AnalyzerInput] = []
+            if let last = lastInputFormat, last != buffer.format {
+                out.append(contentsOf: flushInputsLocked())
+            }
+            lastInputFormat = buffer.format
+            guard buffer.frameLength > 0 else { return out }
+            if buffer.format == target {
+                out.append(AnalyzerInput(buffer: buffer))
+                return out
+            }
+            let conv: AnalyzerInputConverter
+            if let existing = _inputConverter as? AnalyzerInputConverter {
+                conv = existing
+            } else {
+                conv = AnalyzerInputConverter(analyzerFormat: target) { $0.downmix = true }
+                _inputConverter = conv
+            }
+            if let converted = try? conv.convert(buffer, at: nil) {
+                out.append(contentsOf: converted)
+            }
+            return out
+        }
+        return convertWithAVAudioLocked(buffer, to: target).map { AnalyzerInput(buffer: $0) }
+    }
+
+    private func flushInputsLocked() -> [AnalyzerInput] {
+        if #available(macOS 27.0, *), let conv = _inputConverter as? AnalyzerInputConverter {
+            _inputConverter = nil
+            return (try? conv.flush()) ?? []
+        }
+        guard let target else {
+            converter = nil
+            return []
+        }
+        return flushAVAudioLocked(to: target).map { AnalyzerInput(buffer: $0) }
+    }
+
+    private func convertWithAVAudioLocked(_ buffer: AVAudioPCMBuffer, to target: AVAudioFormat) -> [AVAudioPCMBuffer] {
+        var out: [AVAudioPCMBuffer] = []
+        if let last = lastInputFormat, last != buffer.format {
+            out.append(contentsOf: flushAVAudioLocked(to: target))
+        }
+        lastInputFormat = buffer.format
+        guard buffer.frameLength > 0 else { return out }
+        if buffer.format == target {
+            out.append(buffer)
+            return out
+        }
+        if converter == nil || converter?.inputFormat != buffer.format || converter?.outputFormat != target {
+            converter = AVAudioConverter(from: buffer.format, to: target)
+            converter?.downmix = true
+        }
+        guard let converter else { return out }
+        let ratio = target.sampleRate / max(1, buffer.format.sampleRate)
+        let capacity = max(64, AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64)
+        guard let buf = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return out }
         var given = false
         var error: NSError?
-        converter.convert(to: out, error: &error) { _, status in
+        converter.convert(to: buf, error: &error) { _, status in
             if given { status.pointee = .noDataNow; return nil }
             given = true
             status.pointee = .haveData
             return buffer
         }
-        return error == nil && out.frameLength > 0 ? out : nil
+        if error == nil && buf.frameLength > 0 { out.append(buf) }
+        return out
+    }
+
+    private func flushAVAudioLocked(to target: AVAudioFormat) -> [AVAudioPCMBuffer] {
+        guard let conv = converter else { return [] }
+        converter = nil
+        var out: [AVAudioPCMBuffer] = []
+        for _ in 0..<128 {
+            guard let buf = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: 1024) else { break }
+            var error: NSError?
+            let status = conv.convert(to: buf, error: &error) { _, inputStatus in
+                inputStatus.pointee = .endOfStream
+                return nil
+            }
+            if error != nil || buf.frameLength == 0 { break }
+            out.append(buf)
+            if status != .haveData { break }
+        }
+        return out
+    }
+
+    /// Test helper verifying stereo downmix, mid-stream format switches, and end-of-stream tail flushing.
+    public static func convertAndFlushForTesting(_ buffers: [AVAudioPCMBuffer], to target: AVAudioFormat) -> [AVAudioPCMBuffer] {
+        let session = LiveSession()
+        return session.lock.withLock {
+            session.target = target
+            var out: [AVAudioPCMBuffer] = []
+            if #available(macOS 27.0, *), target.commonFormat == .pcmFormatInt16 {
+                for b in buffers { out.append(contentsOf: session.convertInputsLocked(b).map(\.buffer)) }
+                out.append(contentsOf: session.flushInputsLocked().map(\.buffer))
+            } else {
+                for b in buffers { out.append(contentsOf: session.convertWithAVAudioLocked(b, to: target)) }
+                out.append(contentsOf: session.flushAVAudioLocked(to: target))
+            }
+            return out
+        }
+    }
+
+    /// Final transcript plus N-best alternatives and low-confidence words (waits for a model that is still loading, so quick presses keep audio).
+    public func finishWithMetadata() async -> (text: String, alternatives: [String], lowConfidence: [String]) {
+        guard (try? await setup?.value) != nil else {
+            lock.withLock { closed = true; backlog = [] }
+            results?.cancel()
+            finishClip(heard: "")
+            return ("", [], [])
+        }
+        let cont = lock.withLock { () -> AsyncStream<AnalyzerInput>.Continuation? in
+            closed = true
+            let c = self.continuation
+            if let c {
+                for input in flushInputsLocked() { c.yield(input) }
+            }
+            self.continuation = nil
+            return c
+        }
+        cont?.finish()
+        try? await analyzer?.finalizeAndFinishThroughEndOfInput()
+        let res = (try? await results?.value) ?? (text: "", alternatives: [], lowConfidence: [])
+        let text = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        finishClip(heard: text)
+        return (text, res.alternatives, res.lowConfidence)
     }
 
     /// Final transcript plus N-best alternatives (waits for a model that is still loading, so quick presses keep audio).
     public func finishWithAlternatives() async -> (text: String, alternatives: [String]) {
-        guard (try? await setup?.value) != nil else {
-            results?.cancel()
-            finishClip(heard: "")
-            return ("", [])
-        }
-        lock.withLock { continuation }?.finish()
-        try? await analyzer?.finalizeAndFinishThroughEndOfInput()
-        let res = (try? await results?.value) ?? (text: "", alternatives: [])
-        let text = res.0.trimmingCharacters(in: .whitespacesAndNewlines)
-        finishClip(heard: text)
-        return (text, res.1)
+        let meta = await finishWithMetadata()
+        return (meta.text, meta.alternatives)
     }
 
     /// Final transcript (waits for a model that is still loading, so audio from a quick press is still used).
     public func finish() async -> String {
-        await finishWithAlternatives().text
+        await finishWithMetadata().text
     }
 
     /// Throw it away.
@@ -268,8 +475,23 @@ public final class LiveSession: @unchecked Sendable {
             return u
         }
         if let url { try? FileManager.default.removeItem(at: url) }          // cancelled audio is never kept
+        let earlyCont = lock.withLock { () -> AsyncStream<AnalyzerInput>.Continuation? in
+            closed = true
+            backlog = []
+            _inputConverter = nil
+            converter = nil
+            let c = self.continuation
+            self.continuation = nil
+            return c
+        }
+        earlyCont?.finish()
         _ = try? await setup?.value
-        lock.withLock { continuation }?.finish()
+        let lateCont = lock.withLock { () -> AsyncStream<AnalyzerInput>.Continuation? in
+            let c = self.continuation
+            self.continuation = nil
+            return c
+        }
+        lateCont?.finish()
         await analyzer?.cancelAndFinishNow()
         results?.cancel()
     }

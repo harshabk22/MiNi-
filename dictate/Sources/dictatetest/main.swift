@@ -2,6 +2,7 @@ import AVFoundation
 import CoreAudio
 import DictateCore
 import Foundation
+import Speech
 
 // Mini Dictate self-test.  dictatetest            → formatting rules + safety check (instant, offline)
 //                       dictatetest --audio    → also transcribe generated speech (US + Indian-English voices)
@@ -29,6 +30,91 @@ expectTrue("speech model lingers across presses", SpeechEngine.analyzerOptions()
 expectTrue("merges unique N-best alternatives cleanly",
            SpeechEngine.mergeAlternatives([" check whisper flow", "Check Whisper Flow", "Check Wispr Flow"], primary: "Check whisper flow")
            == ["Check Whisper Flow", "Check Wispr Flow"])
+
+print("— speech engine confidence, preset & resampler —")
+let lowConfRuns: [(String, Double?)] = [
+    ("  Rahul, ", 0.52),
+    ("rahul", 0.41),
+    ("?", 0.15),
+    (", ", 0.20),
+    ("a", 0.30),
+    ("I.", 0.25),
+    ("--", 0.10),
+    ("ignored", nil),
+    ("confident", 0.78),
+    ("Subgeons.", 0.61),
+    ("docks!", 0.66),
+    ("whisper?", 0.71),
+    ("Kubernits", 0.49),
+    ("Antigravity,", 0.63),
+    ("extra7", 0.50),
+]
+expectTrue("extractLowConfidenceWords trims punctuation, skips nil/<2-char noise, dedups case-insensitively, and caps at 6",
+           SpeechEngine.extractLowConfidenceWords(runs: lowConfRuns) == ["Rahul", "Subgeons", "docks", "whisper", "Kubernits", "Antigravity"])
+
+let stereo48kFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: 2, interleaved: false)!
+let rightOnly48k = AVAudioPCMBuffer(pcmFormat: stereo48kFmt, frameCapacity: 4800)!
+rightOnly48k.frameLength = 4800
+for i in 0..<4800 {
+    rightOnly48k.floatChannelData?[0][i] = 0
+    rightOnly48k.floatChannelData?[1][i] = 0.4
+}
+let target16kF32 = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)!
+let flushedF32 = LiveSession.convertAndFlushForTesting([rightOnly48k], to: target16kF32)
+let totalFramesF32 = flushedF32.reduce(0) { $0 + Int($1.frameLength) }
+let peakF32 = flushedF32.compactMap { b -> Float? in
+    guard let ch = b.floatChannelData?[0], b.frameLength > 0 else { return nil }
+    var m: Float = 0
+    for i in 0..<Int(b.frameLength) { m = max(m, abs(ch[i])) }
+    return m
+}.max() ?? 0
+let formatF32OK = !flushedF32.isEmpty
+    && flushedF32.allSatisfy { $0.format.sampleRate == 16000 && $0.format.channelCount == 1 && $0.format.commonFormat == .pcmFormatFloat32 }
+expectTrue("convertAndFlushForTesting downmixes right-only 48k stereo to 16k mono Float32 and flushes resampler tail",
+           formatF32OK && totalFramesF32 >= 1580 && peakF32 > 0.05,
+           "frames=\(totalFramesF32) peak=\(peakF32)")
+
+let mono44kFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 44100, channels: 1, interleaved: false)!
+let mono44k = AVAudioPCMBuffer(pcmFormat: mono44kFmt, frameCapacity: 4410)!
+mono44k.frameLength = 4410
+for i in 0..<4410 { mono44k.floatChannelData?[0][i] = 0.3 }
+let mixedSwitched = LiveSession.convertAndFlushForTesting([rightOnly48k, mono44k], to: target16kF32)
+let mixedFrames = mixedSwitched.reduce(0) { $0 + Int($1.frameLength) }
+expectTrue("convertAndFlushForTesting flushes prior converter before switching input format",
+           mixedFrames >= 3150,
+           "frames=\(mixedFrames)")
+
+if #available(macOS 27.0, *) {
+    let target16kI16 = AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true)!
+    let flushedI16 = LiveSession.convertAndFlushForTesting([rightOnly48k], to: target16kI16)
+    let totalFramesI16 = flushedI16.reduce(0) { $0 + Int($1.frameLength) }
+    let peakI16 = flushedI16.compactMap { b -> Float? in
+        guard let ch = b.int16ChannelData?[0], b.frameLength > 0 else { return nil }
+        var m: Float = 0
+        for i in 0..<Int(b.frameLength) { m = max(m, abs(Float(ch[i])) / 32768.0) }
+        return m
+    }.max() ?? 0
+    expectTrue("convertAndFlushForTesting downmixes & flushes Int16 via AnalyzerInputConverter on macOS 27+",
+               totalFramesI16 >= 1580 && peakI16 > 0.05,
+               "frames=\(totalFramesI16) peak=\(peakI16)")
+}
+
+let shortPreset = SpeechEngine.makeDictationPreset(longForm: false)
+let longPreset = SpeechEngine.makeDictationPreset(longForm: true)
+expectTrue("makeDictationPreset configures alternatives, confidence, time ranges, punctuation, and shortForm gating",
+           shortPreset.reportingOptions.contains(.alternativeTranscriptions)
+           && shortPreset.reportingOptions.contains(.volatileResults)
+           && shortPreset.attributeOptions.contains(.transcriptionConfidence)
+           && shortPreset.attributeOptions.contains(.audioTimeRange)
+           && shortPreset.transcriptionOptions.contains(.punctuation)
+           && shortPreset.contentHints.contains(.shortForm)
+           && longPreset.reportingOptions.contains(.alternativeTranscriptions)
+           && longPreset.attributeOptions.contains(.transcriptionConfidence)
+           && longPreset.attributeOptions.contains(.audioTimeRange)
+           && longPreset.transcriptionOptions.contains(.punctuation)
+           && !longPreset.contentHints.contains(.shortForm))
+let resolvedDictLoc = await SpeechEngine.resolvedDictationLocale()
+expectTrue("resolvedDictationLocale returns a valid non-empty locale", !resolvedDictLoc.identifier.isEmpty)
 
 print("— vocabulary —")
 Vocabulary.ensureUserFile()
@@ -579,6 +665,7 @@ if args.contains("--ai") {
 
 if args.contains("--live") {
     print("— live streaming path (audio fed in 0.1 s chunks, like the microphone) —")
+    await SpeechEngine.prewarmAudioAssets()
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("dictate-live.wav")
     let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/say")
     p.arguments = ["-v", "Rishi", "-o", tmp.path, "--data-format=LEI16@44100",
@@ -602,6 +689,17 @@ if args.contains("--live") {
     print("   heard: \(heard)\n   key-release → final text: \(releaseMs) ms · \(r.path)\n\(r.text.split(separator: "\n").map { "   | " + $0 }.joined(separator: "\n"))")
     expectTrue("live path transcribed the message", heard.lowercased().contains("slides") && heard.lowercased().contains("lunch"))
     expectTrue("live path produced a numbered list", r.text.contains("1. ") && r.text.contains("3. "))
+    let metaRec = LiveRecognizer()
+    try await metaRec.start(vocab: ["Rahul"], useMicrophone: false)
+    let metaFile = try AVAudioFile(forReading: tmp)
+    while metaFile.framePosition < metaFile.length {
+        let buf = AVAudioPCMBuffer(pcmFormat: metaFile.processingFormat, frameCapacity: chunk)!
+        try metaFile.read(into: buf, frameCount: chunk)
+        metaRec.feed(buf)
+    }
+    let meta = await metaRec.detach()?.finishWithMetadata() ?? (text: "", alternatives: [], lowConfidence: [])
+    expectTrue("finishWithMetadata returns non-empty transcript and respects lowConfidence cap",
+               meta.text.lowercased().contains("slides") && meta.lowConfidence.count <= 6)
     try? FileManager.default.removeItem(at: tmp)
 }
 

@@ -111,6 +111,7 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         reloadVocab()
         history = historyStore.load()
         AIFormatter.shared.prewarm()
+        Task.detached(priority: .utility) { await SpeechEngine.prewarmAudioAssets() }
         recognizer.onPartial = { [weak self] t in DispatchQueue.main.async { self?.hud.updatePartial(t) } }
         recognizer.onLevel = { [weak self] l in DispatchQueue.main.async { self?.hud.updateLevel(l) } }
         recognizer.onMicrophoneChanged = { [weak self] in DispatchQueue.main.async { self?.microphoneChanged() } }
@@ -287,6 +288,7 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         if useAI && AIFormatter.shared.isAvailable {
             toggle(menu, "Clean rewrite (humanize)", cleanRewrite, #selector(toggleCleanRewrite))
         }
+        toggle(menu, "Use Vocab-Biased Dictation Engine", SpeechEngine.useDictation, #selector(toggleEngine))
         toggle(menu, "Auto-detect calls for meeting notes", autoDetectCalls, #selector(toggleAutoDetectCalls))
         toggle(menu, "Keep temp meeting audio", keepMeetingAudio, #selector(toggleKeepMeetingAudio))
         toggle(menu, "Sounds", sounds, #selector(toggleSounds))
@@ -315,6 +317,10 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     }
     @objc func toggleAI() { useAI.toggle(); UserDefaults.standard.set(useAI, forKey: "useAI") }
     @objc func toggleCleanRewrite() { cleanRewrite.toggle(); UserDefaults.standard.set(cleanRewrite, forKey: "cleanRewrite") }
+    @objc func toggleEngine() {
+        UserDefaults.standard.set(SpeechEngine.useDictation ? "speech" : "dictation", forKey: "engine")
+        Task.detached(priority: .utility) { await SpeechEngine.prewarmAudioAssets() }
+    }
     @objc func toggleAutoDetectCalls() {
         let next = !autoDetectCalls
         UserDefaults.standard.set(next, forKey: "autoDetectCalls")
@@ -690,8 +696,8 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         micOpen = false
         let session = recognizer.detach()          // stops the mic now; the next press gets a fresh session
         Task {
-            let heardRes = await session?.finishWithAlternatives() ?? ("", [])
-            let raw = heardRes.0
+            let heardRes = await session?.finishWithMetadata() ?? (text: "", alternatives: [], lowConfidence: [])
+            let raw = heardRes.text
             diag("stopped: heard \(raw.split(separator: " ").count) words")      // count only
             guard !raw.isEmpty else {
                 AIFormatter.shared.invalidatePrepared()
@@ -704,7 +710,7 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                 return
             }
             let result = await DictateFormatter.format(raw, tone: tone, style: style, useAI: ai, vocabulary: vocab,
-                                                       replacements: reps, snippets: snips, alternatives: heardRes.1,
+                                                       replacements: reps, snippets: snips, alternatives: heardRes.alternatives,
                                                        cursorContext: ctx)
             await self.deliver(result, heard: raw, to: app, savedFocus: savedFocus, seq: mySeq, startedAt: runStartedAt)
         }
