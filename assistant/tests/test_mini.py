@@ -304,6 +304,86 @@ class Meetings(unittest.TestCase):
         shutil.rmtree(mini.MEETINGS, ignore_errors=True)
         self.assertIn("No meeting notes", mini.search_meetings("anything"))
 
+    def test_search_meetings_priority_summary_and_action_items(self):
+        import os, time
+        now = time.time()
+        points = "\n".join(f"- Speaker {i}: Detailed architecture observation number {i} covering latency, memory, and rollout sequencing across services." for i in range(1, 16))
+        decisions = "\n".join(f"- Decision {i}: Agreed on milestone {i}." for i in range(1, 7))
+        actions = "\n".join(f"- [ ] [Owner{i}] -> Complete action item number {i} before release" for i in range(1, 13))
+        big_note = mini.MEETINGS / "2026-11-26-1100-big-sync.md"
+        big_note.write_text(
+            "---\ndate: 2026-11-26T11:00:00Z\nduration: 45m\napp: Zoom\nspeakers: [You, Priya, Rahul]\nactions: 12\n---\n\n"
+            "# Meeting Notes — Zoom (45m)\n\n"
+            "## TL;DR Summary\nFinalized release cutoff and verified all twelve follow-up owners.\n\n"
+            f"## Points by Person\n{points}\n\n"
+            f"## Decisions\n{decisions}\n\n"
+            f"## Action Items\n{actions}\n\n"
+            "---\n\n## Transcript\n[00:01] Priya: Let us lock the rollout checklist.\n",
+            encoding="utf-8",
+        )
+        os.utime(big_note, (now + 60, now + 60))
+        res = mini.search_meetings("action items", mode="summary")
+        self.assertIn("2026-11-26-1100-big-sync.md", res)
+        self.assertIn("Finalized release cutoff", res)
+        for i in range(1, 7):
+            self.assertIn(f"Decision {i}:", res)
+        for i in range(1, 13):
+            self.assertIn(f"action item number {i} before release", res)
+        self.assertIn("read_file", res)
+        tldr_idx = res.index("TL;DR Summary")
+        dec_idx = res.index("Decisions")
+        act_idx = res.index("Action Items")
+        self.assertLess(tldr_idx, dec_idx)
+        self.assertLess(dec_idx, act_idx)
+        if "Points by Person" in res:
+            self.assertLess(act_idx, res.index("Points by Person"))
+        if "2026-11-25-1000-zoom.md" in res:
+            self.assertLess(act_idx, res.index("2026-11-25-1000-zoom.md"))
+        # Even when Points by Person would exceed 3500 chars, Decisions + ALL 12 Action Items + read_file hint survive
+        huge_points = "\n".join(f"- Speaker {i}: " + ("very long discussion context " * 8) + f"item {i}." for i in range(1, 16))
+        big_note.write_text(
+            "# Meeting Notes — Zoom (45m)\n\n"
+            "## TL;DR Summary\nFinalized release cutoff.\n\n"
+            f"## Points by Person\n{huge_points}\n\n"
+            f"## Decisions\n{decisions}\n\n"
+            f"## Action Items\n{actions}\n",
+            encoding="utf-8",
+        )
+        os.utime(big_note, (now + 120, now + 120))
+        res_huge = mini.search_meetings("action items", mode="summary")
+        for i in range(1, 13):
+            self.assertIn(f"action item number {i} before release", res_huge)
+        self.assertIn("Decision 6:", res_huge)
+        self.assertIn("read_file", res_huge)
+        # TOOLS schema + call_tool wire mode
+        sm_tool = next(t for t in mini.TOOLS if t["function"]["name"] == "search_meetings")
+        self.assertIn("mode", sm_tool["function"]["parameters"]["properties"])
+        via_tool = mini.call_tool("search_meetings", {"query": "action items", "mode": "summary"})
+        self.assertIn("action item number 12 before release", via_tool)
+
+    def test_search_meetings_legacy_per_source_and_invalid_mode(self):
+        legacy = mini.MEETINGS / "2026-11-26-0900-legacy.md"
+        chunks = [f"Block {i}: kubernetes cluster migration details line {i}. " + ("padding " * 55) for i in range(1, 5)]
+        legacy.write_text("\n\n".join(chunks), encoding="utf-8")
+        res = mini.search_meetings("kubernetes cluster migration", mode="invalid_mode")
+        self.assertIn("2026-11-26-0900-legacy.md", res)
+        # Headingless legacy note keeps BM25 per_source=2 (at most 2 snippet bullets for that file)
+        file_section = res.split("2026-11-26-0900-legacy.md", 1)[1].split("\n• ", 1)[0]
+        snippets = [ln for ln in file_section.splitlines() if ln.startswith("  - ")]
+        self.assertLessEqual(len(snippets), 2)
+        self.assertGreaterEqual(len(snippets), 1)
+        # Symlink to secret file/dir must never leak even in summary mode
+        secret_file_link = mini.MEETINGS / "2026-11-26-secret-key.md"
+        ssh_dir = Path.home() / ".ssh"
+        if ssh_dir.exists():
+            target = next((p for p in ssh_dir.iterdir() if p.is_file()), ssh_dir)
+            try:
+                secret_file_link.symlink_to(target)
+            except OSError:
+                pass
+            self.assertNotIn("secret-key", mini.search_meetings(target.name, mode="summary"))
+            self.assertNotIn("secret-key", mini.search_meetings("", mode="summary"))
+
 
 class Loop(unittest.TestCase):
     """The agent loop with a scripted fake model: finish gate, rescue, step limit, crash protection."""

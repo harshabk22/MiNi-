@@ -104,8 +104,8 @@ TOOLS = [
         "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["read", "write"]}, "text": {"type": "string", "description": "For write"}}, "required": ["action"]}}},
     {"type": "function", "function": {"name": "remember", "description": "Save a lasting fact about the user or their work to long-term memory.",
         "parameters": {"type": "object", "properties": {"fact": {"type": "string", "description": "One short fact"}}, "required": ["fact"]}}},
-    {"type": "function", "function": {"name": "search_meetings", "description": "Search your local Markdown meeting notes by topic or speaker name.",
-        "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "speaker": {"type": "string", "description": "Optional speaker filter"}}, "required": ["query"]}}},
+    {"type": "function", "function": {"name": "search_meetings", "description": "Search your local Markdown meeting notes by topic or speaker name. Use mode='summary' for full TL;DR, Decisions, and Action Items.",
+        "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "speaker": {"type": "string", "description": "Optional speaker filter"}, "mode": {"type": "string", "enum": ["search", "summary"], "description": "Optional: 'search' (default) or 'summary' for full TL;DR, Decisions, and Action Items"}}, "required": ["query"]}}},
 ]
 
 # Exactly the tool block from MiniCPM5's own chat template.
@@ -671,10 +671,167 @@ def _meeting_speakers(raw: str) -> set[str]:
     return names
 
 
-def search_meetings(query: str, speaker: str = "", limit: int = 5) -> str:
-    """Search Markdown meeting notes in ~/Documents/MiniMeetings by topic and optional speaker filter (pure Python)."""
+_MEETING_META_TERMS = {
+    "action", "actions", "item", "items", "decision", "decisions", "decided", "agreed",
+    "summary", "summarize", "tldr", "tl", "dr", "recap", "overview", "takeaway", "takeaways",
+    "todo", "todos", "task", "tasks", "point", "points", "person", "meeting", "meetings",
+    "note", "notes", "latest", "recent", "last",
+}
+
+
+def _has_markdown_headings(raw: str) -> bool:
+    return bool(re.search(r"^##\s+\S", raw, re.M))
+
+
+def _parse_meeting_sections(raw: str) -> dict:
+    body = re.sub(r"^---\s*\n.*?\n---\s*(?:\n|$)", "", raw, count=1, flags=re.S)
+    title = ""
+    sections = {"tldr": [], "decisions": [], "actions": [], "points": [], "transcript": []}
+    extras = []
+    cur_key = None
+    cur_extra_name = None
+    for line in body.splitlines():
+        s = line.strip()
+        if not s or s == "---":
+            continue
+        if not title and cur_key is None and cur_extra_name is None and s.startswith("# ") and not s.startswith("## "):
+            title = s[2:].strip()
+            continue
+        m = re.match(r"^##\s+(.+)$", s)
+        if m:
+            heading = m.group(1).strip()
+            low = heading.lower()
+            cur_extra_name = None
+            if any(k in low for k in ("tl;dr", "tldr", "summary", "overview", "recap")):
+                cur_key = "tldr"
+            elif "decision" in low:
+                cur_key = "decisions"
+            elif any(k in low for k in ("action", "todo", "to-do", "follow-up", "follow up", "next step")):
+                cur_key = "actions"
+            elif any(k in low for k in ("point", "person", "discussion", "highlight", "topic")):
+                cur_key = "points"
+            elif "transcript" in low:
+                cur_key = "transcript"
+            else:
+                cur_key = None
+                cur_extra_name = heading
+                extras.append((heading, []))
+            continue
+        if cur_key is not None:
+            sections[cur_key].append(s)
+        elif cur_extra_name is not None:
+            extras[-1][1].append(s)
+    return {"title": title, "sections": sections, "extras": extras}
+
+
+def _chunk_meeting_text(raw: str) -> list[str]:
+    if not _has_markdown_headings(raw):
+        chunk, chunks = "", []
+        for line in raw.splitlines():
+            clean_line = line.strip()
+            if not clean_line:
+                continue
+            if chunk and len(chunk) + len(clean_line) + 1 > 450:
+                chunks.append(chunk)
+                chunk = clean_line
+            else:
+                chunk = f"{chunk}\n{clean_line}" if chunk else clean_line
+        if chunk:
+            chunks.append(chunk)
+        return chunks
+
+    body = re.sub(r"^---\s*\n.*?\n---\s*(?:\n|$)", "", raw, count=1, flags=re.S)
+    cur_heading = ""
+    chunk, chunks = "", []
+    for line in body.splitlines():
+        clean_line = line.strip()
+        if not clean_line or clean_line == "---":
+            continue
+        if clean_line.startswith("## "):
+            cur_heading = clean_line
+            if chunk and "transcript" in clean_line.lower():
+                chunks.append(chunk)
+                chunk = clean_line
+                continue
+        if chunk and len(chunk) + len(clean_line) + 1 > 450:
+            chunks.append(chunk)
+            chunk = f"{cur_heading}\n{clean_line}" if cur_heading and not clean_line.startswith("## ") else clean_line
+        else:
+            chunk = f"{chunk}\n{clean_line}" if chunk else clean_line
+    if chunk:
+        chunks.append(chunk)
+    return chunks
+
+
+def _is_priority_query(query: str) -> bool:
+    return bool(re.search(
+        r"\b(action\s*items?|actions?|decisions?|decided|agreed|summary|summarize|tl;?dr|recap|takeaways?|todos?|to-dos?|follow[- ]?ups?|next\s+steps?)\b",
+        query.lower(),
+    ))
+
+
+def _section_has_items(lines: list[str]) -> bool:
+    return any(not re.match(r"^-\s*none(?:\s+\w+)*\.$", ln, re.I) for ln in lines)
+
+
+def _format_priority_note(p: Path, parsed: dict, secondary_lines: list[str], prefix: str, max_chars: int = 3500) -> str:
+    sec = parsed["sections"]
+    header = f"\n• {_short(p)}" + (f" — {parsed['title']}" if parsed["title"] else "")
+    core = [header]
+    if sec["tldr"]:
+        core.append("  ## TL;DR Summary")
+        core.extend(f"  {ln}" for ln in sec["tldr"])
+    if sec["decisions"]:
+        core.append("  ## Decisions")
+        core.extend(f"  {ln}" for ln in sec["decisions"])
+    if sec["actions"]:
+        core.append("  ## Action Items")
+        core.extend(f"  {ln}" for ln in sec["actions"])
+    hint_line = f"  Tip: use read_file(\"{_short(p)}\") for the full transcript and complete notes."
+
+    core_text = "\n".join(core)
+    sec_text = "\n".join(secondary_lines)
+    reserve_sec = min(len(sec_text), 500) if secondary_lines else 0
+    used_len = len(prefix) + 1 + len(core_text) + 1 + len(hint_line) + (1 + reserve_sec if reserve_sec else 0)
+    points_budget = max_chars - used_len
+
+    points_lines = []
+    if sec["points"] and points_budget > 40:
+        pts_header = "  ## Points by Person"
+        cur_pts = [pts_header]
+        pts_len = len(pts_header)
+        omitted = 0
+        for idx, ln in enumerate(sec["points"]):
+            row = f"  {ln}"
+            if pts_len + 1 + len(row) <= points_budget - 36:
+                cur_pts.append(row)
+                pts_len += 1 + len(row)
+            else:
+                omitted = len(sec["points"]) - idx
+                break
+        if len(cur_pts) > 1:
+            if omitted > 0:
+                cur_pts.append(f"  - ... (+{omitted} more points; see read_file)")
+            points_lines = cur_pts
+
+    out_lines = [prefix] + core + points_lines + [hint_line]
+    cur_text = "\n".join(out_lines)
+    if len(cur_text) > max_chars:
+        return cur_text[:max_chars]
+    for ln in secondary_lines:
+        if len(cur_text) + 1 + len(ln) > max_chars:
+            break
+        cur_text += "\n" + ln
+    return cur_text
+
+
+def search_meetings(query: str, speaker: str = "", limit: int = 5, mode: str = "search") -> str:
+    """Search Markdown meeting notes in ~/Documents/MiniMeetings by topic, speaker, or priority summary mode."""
     if limit <= 0:
         return "No meeting notes matched (limit <= 0)."
+    clean_mode = mode.strip().lower() if isinstance(mode, str) else "search"
+    if clean_mode not in ("search", "summary"):
+        clean_mode = "search"
     root = MEETINGS
     if not root.exists():
         return f"No meeting notes folder yet ({_short(root)})."
@@ -706,48 +863,100 @@ def search_meetings(query: str, speaker: str = "", limit: int = 5) -> str:
                 continue
         idx = len(docs)
         docs.append((p, raw))
-        # Chunk full Markdown cleanly (~450 chars) without dropping short trailing turns or bullets <= 60 chars.
-        chunk, chunks = "", []
-        for line in raw.splitlines():
-            clean_line = line.strip()
-            if not clean_line:
-                continue
-            if chunk and len(chunk) + len(clean_line) + 1 > 450:
-                chunks.append(chunk)
-                chunk = clean_line
-            else:
-                chunk = f"{chunk}\n{clean_line}" if chunk else clean_line
-        if chunk:
-            chunks.append(chunk)
-        for pass_txt in chunks:
+        for pass_txt in _chunk_meeting_text(raw):
             pool.append((idx, pass_txt))
     if not docs:
         who = f" for speaker '{speaker}'" if spk_low else ""
         return f"No meeting notes matched '{query}'{who}."
-    if not _terms(query):
+
+    priority = (clean_mode == "summary") or _is_priority_query(query)
+    q_terms = _terms(query)
+    if not q_terms:
+        if clean_mode == "summary" and _has_markdown_headings(docs[0][1]):
+            parsed0 = _parse_meeting_sections(docs[0][1])
+            sec_lines = []
+            for p2, raw2 in docs[1:limit]:
+                tldr_m = re.search(r"## TL;DR Summary\s*\n+(.+)", raw2)
+                snippet = tldr_m.group(1).strip() if tldr_m else (raw2.strip().splitlines()[0][:140] if raw2.strip() else "")
+                sec_lines.append(f"\n• {_short(p2)} — {snippet}")
+            return _format_priority_note(
+                docs[0][0],
+                parsed0,
+                sec_lines,
+                f"Meeting notes ({min(limit, len(docs))} of {len(docs)}):",
+            )
         lines = [f"Meeting notes ({min(limit, len(docs))} of {len(docs)}):"]
         for p, raw in docs[:limit]:
             tldr_m = re.search(r"## TL;DR Summary\s*\n+(.+)", raw)
             snippet = tldr_m.group(1).strip() if tldr_m else raw.strip().splitlines()[0][:140]
             lines.append(f"\n• {_short(p)} — {snippet}")
         return "\n".join(lines)[:3500]
+
     best = _rank(pool, query, k=max(limit * 2, 6), per_source=2, decay=False) if pool else []
-    used = []
+    best_srcs = []
     for src, _ in best:
-        if src not in used:
-            used.append(src)
-        if len(used) >= limit:
-            break
+        if src not in best_srcs:
+            best_srcs.append(src)
+
+    topic_terms = [t for t in q_terms if t not in _MEETING_META_TERMS]
+    if priority and not topic_terms:
+        want_actions = any(w in q_terms for w in ("action", "actions", "todo", "todos", "task", "tasks"))
+        want_decisions = any(w in q_terms for w in ("decision", "decisions", "decided", "agreed"))
+        eligible = []
+        for idx, (_, raw) in enumerate(docs):
+            has_hd = _has_markdown_headings(raw)
+            if not has_hd and idx not in best_srcs:
+                continue
+            if has_hd:
+                sec = _parse_meeting_sections(raw)["sections"]
+                if want_actions:
+                    score_key = (0 if _section_has_items(sec["actions"]) else 1, idx)
+                elif want_decisions:
+                    score_key = (0 if _section_has_items(sec["decisions"]) else 1, idx)
+                else:
+                    score_key = (0, idx)
+                if clean_mode == "summary" or idx in best_srcs or score_key[0] == 0:
+                    eligible.append((score_key, idx))
+            else:
+                eligible.append(((2, idx), idx))
+        eligible.sort(key=lambda item: item[0])
+        used = [idx for _, idx in eligible[:limit]]
+    else:
+        used = best_srcs[:limit]
+
     if not used:
         return f"No meeting notes matched '{query}'."
-    out = [f"Meeting notes matching: {query}"]
+
+    header_line = f"Meeting notes matching: {query}"
+    p1, raw1 = docs[used[0]]
+    if priority and _has_markdown_headings(raw1):
+        parsed1 = _parse_meeting_sections(raw1)
+        sec_lines = []
+        for src in used[1:]:
+            p2, raw2 = docs[src]
+            sec_lines.append(f"\n• {_short(p2)}")
+            snips = [snippet for s, snippet in best if s == src]
+            if snips:
+                for snippet in snips[:2]:
+                    sec_lines.append(f"  - {snippet}")
+            else:
+                tldr_m = re.search(r"## TL;DR Summary\s*\n+(.+)", raw2)
+                if tldr_m:
+                    sec_lines.append(f"  - {tldr_m.group(1).strip()}")
+        return _format_priority_note(p1, parsed1, sec_lines, header_line)
+
+    out = [header_line]
     for src in used:
         p, _ = docs[src]
         out.append(f"\n• {_short(p)}")
         for s, snippet in best:
             if s == src:
                 out.append(f"  - {snippet}")
-    return "\n".join(out)[:3500]
+    hint = f"\n  Tip: use read_file(\"{_short(p1)}\") for the full transcript and notes."
+    res = "\n".join(out)
+    if len(res) + len(hint) <= 3500:
+        res += hint
+    return res[:3500]
 
 
 def read_webpage(url: str) -> str:
@@ -1438,7 +1647,7 @@ def call_tool(name: str, args: dict) -> str:
             return res
         if name == "search_meetings":
             print(f"{DIM}  🗂 searching meeting notes: {args.get('query', '')}{RESET}")
-            return search_meetings(args.get("query", ""), args.get("speaker", ""))
+            return search_meetings(args.get("query", ""), args.get("speaker", ""), mode=args.get("mode", "search"))
     except Exception as e:  # a broken tool must never crash the chat
         return f"Tool error: {e}"
     return f"Unknown tool '{name}'. Available: " + ", ".join(t["function"]["name"] for t in TOOLS) + "."
