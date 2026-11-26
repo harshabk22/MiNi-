@@ -41,7 +41,9 @@ public enum Rules {
 
     /// um, uh, erm… (Apple's speech model already drops most of these; this catches the rest)
     public static func removeFillers(_ s: String) -> String {
-        var t = sub(s, "\\b(um+|uh+|uhm+|erm+|hmm+)\\b[,.]?\\s*", "")
+        // Consume preceding comma when fillers sit before terminal punctuation or end-of-text ("Yeah, um." -> "Yeah.").
+        var t = sub(s, "\\s*,\\s*(?:\\b(?:um+|uh+|uhm+|erm+|hmm+)\\b[,\\s]*)+(?=[.?!]|$)", "")
+        t = sub(t, "\\b(um+|uh+|uhm+|erm+|hmm+)\\b,?\\s*", "")
         // "the the" -> "the", but real repetition ("had had", "that that") is kept
         t = sub(t, "\\b(?!(?:had|that|very|really|so|no|yes|bye|ha|ok)\\b)(\\w+)(\\s+\\1\\b)+", "$1")
         return tidy(t)

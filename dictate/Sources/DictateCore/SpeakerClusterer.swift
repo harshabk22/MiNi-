@@ -485,10 +485,18 @@ public enum SpeakerClusterer {
         var out: [TimedSegment] = []
         for seg in sorted {
             if var prev = out.last, prev.speaker == seg.speaker, seg.start - prev.end < 1.2 {
+                var mergedLow = prev.lowConfidence
+                var seenLow = Set(mergedLow.map { $0.lowercased() })
+                for w in seg.lowConfidence where mergedLow.count < 6 {
+                    if seenLow.insert(w.lowercased()).inserted {
+                        mergedLow.append(w)
+                    }
+                }
                 prev = TimedSegment(start: prev.start, end: max(prev.end, seg.end),
                                     text: SpeechEngine.join(prev.text, seg.text),
                                     alternatives: Array((prev.alternatives + seg.alternatives).prefix(6)),
-                                    speaker: prev.speaker)
+                                    speaker: prev.speaker,
+                                    lowConfidence: mergedLow)
                 out[out.count - 1] = prev
             } else {
                 out.append(seg)

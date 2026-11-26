@@ -533,6 +533,81 @@ vpStore.save(profiles: [VoiceprintEntry(name: "Priya", vector: [1, 0, 0, 0])])
 expectTrue("VoiceprintStore persists and reloads named speaker vectors",
            vpStore.load().first?.name == "Priya")
 try? FileManager.default.removeItem(at: vpURL)
+
+let legacySegJSON = #"{"start":1.0,"end":2.5,"text":"Hello team.","alternatives":[],"speaker":"Priya"}"#
+let decodedLegacySeg = try JSONDecoder().decode(TimedSegment.self, from: Data(legacySegJSON.utf8))
+let modernSegJSON = #"{"start":1.0,"end":2.5,"text":"Check Kubernits.","alternatives":[],"speaker":"Priya","lowConfidence":["Kubernits"]}"#
+let decodedModernSeg = try JSONDecoder().decode(TimedSegment.self, from: Data(modernSegJSON.utf8))
+expectTrue("TimedSegment Codable backwards-compatibly defaults missing lowConfidence to [] and preserves present tokens",
+           decodedLegacySeg.lowConfidence == [] && decodedLegacySeg.speaker == "Priya"
+           && decodedModernSeg.lowConfidence == ["Kubernits"])
+
+expect("removeFillers consumes comma before filler at terminal punctuation",
+       Rules.removeFillers("Yeah, um."),
+       "Yeah.")
+expect("removeFillers handles chained fillers before terminal punctuation",
+       Rules.removeFillers("Yeah, um, uh."),
+       "Yeah.")
+expect("removeFillers preserves terminal period after trailing filler",
+       Rules.removeFillers("I think um."),
+       "I think.")
+expect("removeFillers drops fillers mid-sentence cleanly",
+       Rules.apply("um so I think uh we should go", tone: .neutral),
+       "So I think we should go")
+
+let dirtySegs = [
+    TimedSegment(start: 1.0, end: 3.5, text: "check Kubernits and wisfer flow", speaker: "Priya", lowConfidence: ["Kubernits", "wisfer", "flow"]),
+    TimedSegment(start: 4.0, end: 6.5, text: "update billing docks and whisper", speaker: "Rahul", lowConfidence: ["docks", "whisper"]),
+    TimedSegment(start: 7.0, end: 9.0, text: "Many people whisper at the docks", speaker: "You", lowConfidence: []),
+]
+let cleanedSegs = MeetingTranscriber.cleanSegments(
+    dirtySegs,
+    vocabulary: ["Kubernetes", "Wispr Flow", "billing docs", "Wispr", "Mini"],
+    replacements: [Vocabulary.Replacement(wrong: "wisfer flow", right: "Wispr Flow")]
+)
+expectTrue("cleanSegments fixes vocab phrases and low-confidence homophones while keeping timestamps/speakers and confident English words",
+           cleanedSegs.count == 3
+           && cleanedSegs[0].text == "check Kubernetes and Wispr Flow"
+           && cleanedSegs[0].start == 1.0 && cleanedSegs[0].end == 3.5 && cleanedSegs[0].speaker == "Priya"
+           && cleanedSegs[1].text == "update billing docs and Wispr"
+           && cleanedSegs[2].text == "Many people whisper at the docks",
+           "got: \(cleanedSegs.map(\.text))")
+
+let cleanedNoRep = MeetingTranscriber.cleanSegments(
+    [TimedSegment(start: 1.0, end: 2.0, text: "check Kubernits and wisfer flow", speaker: "Priya")],
+    vocabulary: ["Kubernetes", "Wispr Flow"],
+    replacements: []
+)
+expect("cleanSegments repairs multi-word vocabulary phrases even without explicit replacements",
+       cleanedNoRep.first?.text ?? "",
+       "check Kubernetes and Wispr Flow")
+
+let mergedLow = SpeakerClusterer.mergeTimeline(
+    you: [],
+    remote: [
+        TimedSegment(start: 0.0, end: 1.0, text: "First part", speaker: "Priya", lowConfidence: ["a1", "a2", "a3", "a4"]),
+        TimedSegment(start: 1.5, end: 2.5, text: "second part", speaker: "Priya", lowConfidence: ["a2", "b1", "b2", "b3"]),
+    ]
+)
+expectTrue("mergeTimeline forwards deduplicated capped lowConfidence tokens",
+           mergedLow.count == 1 && mergedLow[0].lowConfidence == ["a1", "a2", "a3", "a4", "b1", "b2"])
+
+let summarizerInput = [
+    TimedSegment(start: 1.0, end: 4.0, text: "Okay, I'll fix it.", speaker: "Priya"),
+    TimedSegment(start: 4.5, end: 5.0, text: "Um.", speaker: "Rahul"),
+    TimedSegment(start: 5.5, end: 6.0, text: "Yeah, um.", speaker: "Rahul"),
+    TimedSegment(start: 6.5, end: 7.0, text: "Okay, cool.", speaker: "Rahul"),
+    TimedSegment(start: 7.5, end: 8.0, text: "Can you hear me?", speaker: "You"),
+    TimedSegment(start: 10.0, end: 13.0, text: "Yes, 45 seconds", speaker: "Priya"),
+    TimedSegment(start: 28.0, end: 31.0, text: "No, ship December 3", speaker: "Priya"),
+]
+let summarizerLines = MeetingTranscriber.renderSummarizerLines(summarizerInput)
+expectTrue("renderSummarizerLines strips exact whole-utterance backchannels, consolidates <15s same-speaker turns, and splits >=15s gaps",
+           summarizerLines == [
+               "[00:01] Priya: Okay, I'll fix it. Yes, 45 seconds",
+               "[00:28] Priya: No, ship December 3",
+           ],
+           "got: \(summarizerLines)")
 print("— chunked meeting summarizer & markdown notes —")
 expect("formats MM:SS and H:MM:SS timestamps",
        MeetingSummarizer.formatTimestamp(75) + "|" + MeetingSummarizer.formatTimestamp(3665),
