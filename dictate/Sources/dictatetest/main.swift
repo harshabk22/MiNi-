@@ -334,6 +334,31 @@ expect("extracts speaker name from Google Meet live caption",
 expect("extracts speaker name from active speaking badge",
        CallDetector.extractSpeakerHint(from: ["Rahul Verma is speaking", "Muted"], ownName: nil) ?? "",
        "Rahul Verma")
+print("— meeting transcriber & pure-Accelerate speaker clusterer —")
+expect("cleanSpacing collapses double spaces from time-indexed Speech runs",
+       MeetingTranscriber.cleanSpacing("Let   us  ship   on Friday ."),
+       "Let us ship on Friday .")
+let srSamples = (0..<16_000).map { sinf(Float($0) * 0.09) * 0.2 }
+let weakerDelayedBleed = [Float](repeating: 0, count: 320) + srSamples.dropLast(320).map { $0 * 0.4 }
+let youBleedSeg = [TimedSegment(start: 0.0, end: 1.0, text: "Let us ship on Friday.", speaker: "You")]
+let otherSeg = [TimedSegment(start: 0.0, end: 1.0, text: "Let us ship on Friday.", speaker: "")]
+let youIndependentSeg = [TimedSegment(start: 2.0, end: 3.0, text: "Sounds great to me.", speaker: "You")]
+let suppressed = SpeakerClusterer.suppressEchoBleed(
+    youSegments: youBleedSeg + youIndependentSeg,
+    otherSegments: otherSeg,
+    youSamples: weakerDelayedBleed,
+    otherSamples: srSamples
+)
+expectTrue("echo bleed gate suppresses mirrored Track A bleed while keeping independent user speech",
+           suppressed.count == 1 && suppressed.first?.text == "Sounds great to me.")
+
+let vpURL = FileManager.default.temporaryDirectory.appendingPathComponent("mini-dictate-vp-test.json")
+try? FileManager.default.removeItem(at: vpURL)
+let vpStore = VoiceprintStore(url: vpURL)
+vpStore.save(profiles: [VoiceprintEntry(name: "Priya", vector: [1, 0, 0, 0])])
+expectTrue("VoiceprintStore persists and reloads named speaker vectors",
+           vpStore.load().first?.name == "Priya")
+try? FileManager.default.removeItem(at: vpURL)
 let args = CommandLine.arguments
 // --engine dictation: run the speech tests with Apple's DictationTranscriber (in memory only, nothing saved)
 if let i = args.firstIndex(of: "--engine"), i + 1 < args.count { UserDefaults.standard.register(defaults: ["engine": args[i + 1]]) }
@@ -356,6 +381,23 @@ if args.contains("--audio") {
         let ms = Int(Date().timeIntervalSince(t0) * 1000)
         expectTrue("\(voice) (\(ms) ms): \(heard)", heard.lowercased().contains(mustContain))
     }
+    // End-to-end zero-external-model meeting diarization check on 2 synthetic voices (Samantha vs Rishi)
+    let fS = tmp.appendingPathComponent("spk_sam.wav"), fR = tmp.appendingPathComponent("spk_rishi.wav")
+    for (v, t, u) in [("Samantha", "We should freeze the API schema before Tuesday afternoon.", fS),
+                      ("Rishi", "Agreed, I will update the backend tests and deploy the fix.", fR)] {
+        let sp = Process(); sp.executableURL = URL(fileURLWithPath: "/usr/bin/say")
+        sp.arguments = ["-v", v, "-o", u.path, "--data-format=LEI16@16000", t]
+        try sp.run(); sp.waitUntilExit()
+    }
+    let samSegs = (try? await MeetingTranscriber.transcribeFile(fS, trackSpeaker: "")) ?? []
+    let rishiSegs = (try? await MeetingTranscriber.transcribeFile(fR, trackSpeaker: "")) ?? []
+    let combinedSamples = SpeakerClusterer.loadMono16k(fS) + [Float](repeating: 0, count: 16_000) + SpeakerClusterer.loadMono16k(fR)
+    let samOffset = Double(SpeakerClusterer.loadMono16k(fS).count) / 16_000.0 + 1.0
+    let mergedRaw = samSegs + rishiSegs.map { TimedSegment(start: $0.start + samOffset, end: $0.end + samOffset, text: $0.text, speaker: "") }
+    let attributed = SpeakerClusterer.attributeRemoteTurns(segments: mergedRaw, samples: combinedSamples, hints: [], savedProfiles: [])
+    let uniqueSpeakers = Set(attributed.map(\.speaker))
+    expectTrue("time-indexed Speech + pure Accelerate DSP splits 2 distinct voices (\(uniqueSpeakers.sorted().joined(separator: ", ")))",
+               !samSegs.isEmpty && !rishiSegs.isEmpty && uniqueSpeakers.count == 2)
     try? FileManager.default.removeItem(at: tmp)
 }
 
