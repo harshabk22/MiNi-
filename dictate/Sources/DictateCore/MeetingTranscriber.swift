@@ -27,16 +27,30 @@ public enum MeetingTranscriber {
     }
 
     public static func resolveMeetingLocale() async -> Locale {
+        let installed = await SpeechTranscriber.installedLocales
         if let override = UserDefaults.standard.string(forKey: "meetingLocale"), !override.isEmpty {
             let loc = Locale(identifier: override)
-            if let supported = await SpeechTranscriber.supportedLocale(equivalentTo: loc) { return supported }
+            if let supported = await SpeechTranscriber.supportedLocale(equivalentTo: loc),
+               installed.contains(supported) {
+                return supported
+            }
         }
-        let installed = await SpeechTranscriber.installedLocales
         let regionCode = Locale.current.region?.identifier
-        if let regionCode, let regional = installed.first(where: { $0.region?.identifier == regionCode && $0.language.languageCode?.identifier == "en" }) {
+        if let regionCode,
+           let regional = installed.first(where: { $0.region?.identifier == regionCode && $0.language.languageCode?.identifier == "en" }) {
             return regional
         }
-        return SpeechEngine.locale
+        if let supported = await SpeechTranscriber.supportedLocale(equivalentTo: SpeechEngine.locale),
+           installed.contains(supported) {
+            return supported
+        }
+        return installed.first ?? SpeechEngine.locale
+    }
+
+    private static func finiteRange(_ start: CMTime, _ end: CMTime) -> (TimeInterval, TimeInterval)? {
+        let s = start.seconds, e = end.seconds
+        guard s.isFinite, e.isFinite, s >= 0 else { return nil }
+        return (s, max(s, e))
     }
 
     /// Splits a single time-indexed SpeechTranscriber result into pause-delimited segments.
@@ -45,20 +59,21 @@ public enum MeetingTranscriber {
                                             trackSpeaker: String = "") -> [TimedSegment] {
         let alts = SpeechEngine.mergeAlternatives(result.alternatives.map { String($0.characters) },
                                                 primary: String(result.text.characters), limit: 3)
+        let fallbackRange = finiteRange(result.range.start, result.range.end) ?? (0, 0)
         var pieces: [(start: TimeInterval, end: TimeInterval, text: String)] = []
         for run in result.text.runs {
             let chunk = String(result.text[run.range].characters)
             guard !chunk.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-            if let tr = run.audioTimeRange {
-                pieces.append((tr.start.seconds, tr.end.seconds, chunk))
+            if let tr = run.audioTimeRange, let fin = finiteRange(tr.start, tr.end) {
+                pieces.append((fin.0, fin.1, chunk))
             } else {
-                pieces.append((result.range.start.seconds, result.range.end.seconds, chunk))
+                pieces.append((fallbackRange.0, fallbackRange.1, chunk))
             }
         }
         guard !pieces.isEmpty else {
             let clean = cleanSpacing(String(result.text.characters))
             guard !clean.isEmpty else { return [] }
-            return [TimedSegment(start: result.range.start.seconds, end: result.range.end.seconds,
+            return [TimedSegment(start: fallbackRange.0, end: fallbackRange.1,
                                  text: clean, alternatives: alts, speaker: trackSpeaker)]
         }
 
@@ -108,19 +123,30 @@ public enum MeetingTranscriber {
             try await analyzer.setContext(ctx)
         }
 
-        async let collector: [TimedSegment] = {
+        let collectorTask = Task<[TimedSegment], Error> {
             var all: [TimedSegment] = []
             for try await res in transcriber.results where res.isFinal {
                 all.append(contentsOf: extractTimedSegments(from: res, pauseThreshold: pauseThreshold, trackSpeaker: trackSpeaker))
             }
             return all
-        }()
-
-        if let last = try await analyzer.analyzeSequence(from: file) {
-            try await analyzer.finalizeAndFinish(through: last)
-        } else {
-            await analyzer.cancelAndFinishNow()
         }
-        return try await collector
+
+        do {
+            if let last = try await analyzer.analyzeSequence(from: file) {
+                try await analyzer.finalizeAndFinish(through: last)
+            } else {
+                await analyzer.cancelAndFinishNow()
+            }
+            return try await collectorTask.value
+        } catch {
+            await analyzer.cancelAndFinishNow()
+            collectorTask.cancel()
+            throw error
+        }
+    }
+
+    /// Ask macOS to release retained offline speech assets after batch meeting transcription finishes.
+    public static func releaseModels() async {
+        await SpeechModels.endRetention()
     }
 }

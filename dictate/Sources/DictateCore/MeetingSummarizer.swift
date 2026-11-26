@@ -52,16 +52,23 @@ public enum MeetingSummarizer {
                                                  operation: @escaping @Sendable () async -> T) async -> T {
         await withCheckedContinuation { cont in
             let gate = TimeoutGate(cont)
-            let work = Task { gate.resolve(await operation()) }
-            Task {
+            let work = Task {
+                gate.resolve(await operation())
+            }
+            let sleepTask = Task {
                 try? await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))
                 work.cancel()
                 gate.resolve(onTimeout)
+            }
+            Task {
+                _ = await work.value
+                sleepTask.cancel()
             }
         }
     }
 
     public static func formatTimestamp(_ seconds: TimeInterval) -> String {
+        guard seconds.isFinite else { return "00:00" }
         let total = max(0, Int(seconds.rounded()))
         let h = total / 3600
         let m = (total % 3600) / 60
@@ -105,21 +112,46 @@ public enum MeetingSummarizer {
         chunkLines(lines, maxTokens: maxTokens) { estimatedTokens($0) }
     }
 
+    private static func splitOversizedLine(_ line: String, maxTokens: Int, measure: (String) async -> Int) async -> [String] {
+        if await measure(line) <= maxTokens { return [line] }
+        let words = line.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+        var out: [String] = []
+        var cur: [String] = []
+        for w in words {
+            let candidate = (cur + [w]).joined(separator: " ")
+            if !cur.isEmpty {
+                let tok = await measure(candidate)
+                if tok > maxTokens {
+                    out.append(cur.joined(separator: " "))
+                    cur = [w]
+                    continue
+                }
+            }
+            cur.append(w)
+        }
+        if !cur.isEmpty { out.append(cur.joined(separator: " ")) }
+        return out
+    }
+
     public static func chunkTranscriptLines(_ lines: [String], maxTokens: Int = 3500, model: SystemLanguageModel) async -> [String] {
         let budget = min(maxTokens, max(1200, model.contextSize / 2 - 500))
-        var chunks: [String] = []
-        var cur: [String] = []
-        var curTok = 0
+        var expanded: [String] = []
         for line in lines {
             let clean = line.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !clean.isEmpty else { continue }
-            let tok = await countTokens(clean, model: model)
+            expanded.append(contentsOf: await splitOversizedLine(clean, maxTokens: budget) { await countTokens($0, model: model) })
+        }
+        var chunks: [String] = []
+        var cur: [String] = []
+        var curTok = 0
+        for line in expanded {
+            let tok = await countTokens(line, model: model)
             if !cur.isEmpty && curTok + tok > budget {
                 chunks.append(cur.joined(separator: "\n"))
-                cur = [clean]
+                cur = [line]
                 curTok = tok
             } else {
-                cur.append(clean)
+                cur.append(line)
                 curTok += tok + 1
             }
         }
@@ -128,19 +160,35 @@ public enum MeetingSummarizer {
     }
 
     private static func chunkLines(_ lines: [String], maxTokens: Int, measure: (String) -> Int) -> [String] {
-        var chunks: [String] = []
-        var cur: [String] = []
-        var curTok = 0
+        var expanded: [String] = []
         for line in lines {
             let clean = line.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !clean.isEmpty else { continue }
-            let tok = measure(clean)
+            if measure(clean) <= maxTokens {
+                expanded.append(clean)
+            } else {
+                var cur: [String] = []
+                for w in clean.split(whereSeparator: { $0.isWhitespace }).map(String.init) {
+                    let cand = (cur + [w]).joined(separator: " ")
+                    if !cur.isEmpty && measure(cand) > maxTokens {
+                        expanded.append(cur.joined(separator: " "))
+                        cur = [w]
+                    } else { cur.append(w) }
+                }
+                if !cur.isEmpty { expanded.append(cur.joined(separator: " ")) }
+            }
+        }
+        var chunks: [String] = []
+        var cur: [String] = []
+        var curTok = 0
+        for line in expanded {
+            let tok = measure(line)
             if !cur.isEmpty && curTok + tok > maxTokens {
                 chunks.append(cur.joined(separator: "\n"))
-                cur = [clean]
+                cur = [line]
                 curTok = tok
             } else {
-                cur.append(clean)
+                cur.append(line)
                 curTok += tok + 1
             }
         }
@@ -177,7 +225,7 @@ public enum MeetingSummarizer {
                                            prompt: String, schema: GenerationSchema,
                                            timeout: Double = 15.0) async -> MeetingNotesBody? {
         let session = LanguageModelSession(model: model, instructions: instructions)
-        let opts = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 700)
+        let opts = GenerationOptions(samplingMode: .greedy, maximumResponseTokens: 1024)
         return await withTimeout(seconds: timeout, onTimeout: nil) {
             do {
                 let res = try await session.respond(to: prompt, schema: schema, options: opts)
@@ -187,6 +235,27 @@ public enum MeetingSummarizer {
                 return nil
             }
         }
+    }
+
+    /// Filter out hallucinated numbers not grounded in the source chunk/transcript.
+    static func filterHallucinatedItems(_ items: [String], sourceNums: Set<String>) -> [String] {
+        items.filter { item in
+            let itemNums = Set(Eval.words(item).filter { $0.first?.isNumber == true })
+            return itemNums.isSubset(of: sourceNums)
+        }
+    }
+
+    private static func verifyNotes(_ notes: MeetingNotesBody, sourceText: String) -> MeetingNotesBody {
+        let sourceNums = Set(Eval.words(sourceText).filter { $0.first?.isNumber == true })
+        var copy = notes
+        copy.pointsByPerson = dedupe(filterHallucinatedItems(copy.pointsByPerson, sourceNums: sourceNums))
+        copy.decisions = dedupe(filterHallucinatedItems(copy.decisions, sourceNums: sourceNums))
+        copy.actionItems = dedupe(filterHallucinatedItems(copy.actionItems, sourceNums: sourceNums))
+        let tldrNums = Set(Eval.words(copy.tldr).filter { $0.first?.isNumber == true })
+        if !tldrNums.isSubset(of: sourceNums) {
+            copy.tldr = copy.pointsByPerson.first ?? ""
+        }
+        return copy
     }
 
     private static func dedupe(_ items: [String]) -> [String] {
@@ -201,10 +270,57 @@ public enum MeetingSummarizer {
         return out
     }
 
+    /// Hierarchical tree-merge so long meetings never silently drop later chunks when exceeding contextSize.
+    private static func treeMerge(parts: [MeetingNotesBody], model: SystemLanguageModel, schema: GenerationSchema) async -> MeetingNotesBody? {
+        guard !parts.isEmpty else { return nil }
+        if parts.count == 1 { return parts[0] }
+        let maxMergeTok = max(1200, model.contextSize - 1400)
+        var round = parts
+        for _ in 0..<4 where round.count > 1 {
+            var batches: [[MeetingNotesBody]] = []
+            var curBatch: [MeetingNotesBody] = []
+            for p in round {
+                let block = (curBatch + [p]).enumerated().map { idx, c in
+                    "Part \(idx + 1): \(c.tldr)\nPoints: \(c.pointsByPerson.joined(separator: "; "))\nDecisions: \(c.decisions.joined(separator: "; "))\nActions: \(c.actionItems.joined(separator: "; "))"
+                }.joined(separator: "\n\n")
+                if !curBatch.isEmpty {
+                    let tok = await countTokens(block, model: model)
+                    if tok > maxMergeTok {
+                        batches.append(curBatch)
+                        curBatch = [p]
+                        continue
+                    }
+                }
+                curBatch.append(p)
+            }
+            if !curBatch.isEmpty { batches.append(curBatch) }
+
+            var nextRound: [MeetingNotesBody] = []
+            for batch in batches {
+                if batch.count == 1 { nextRound.append(batch[0]); continue }
+                let text = batch.enumerated().map { idx, c in
+                    "Part \(idx + 1): \(c.tldr)\nPoints: \(c.pointsByPerson.joined(separator: "; "))\nDecisions: \(c.decisions.joined(separator: "; "))\nActions: \(c.actionItems.joined(separator: "; "))"
+                }.joined(separator: "\n\n")
+                let merged = await generateStructured(model: model, instructions: mergeInstructions,
+                                                      prompt: "Combine into cohesive final meeting notes:\n\n\(text)", schema: schema)
+                    ?? MeetingNotesBody(
+                        tldr: batch.map(\.tldr).filter { !$0.isEmpty }.joined(separator: " "),
+                        pointsByPerson: batch.flatMap(\.pointsByPerson),
+                        decisions: batch.flatMap(\.decisions),
+                        actionItems: batch.flatMap(\.actionItems)
+                    )
+                nextRound.append(merged)
+            }
+            round = nextRound
+        }
+        return round.first
+    }
+
     /// Generates clean YAML Markdown notes using chunked FoundationModels, always preserving full transcript.
     public static func summarizeToMarkdown(segments: [TimedSegment], metadata: MeetingNoteMetadata,
                                            useAI: Bool = true) async -> String {
         let lines = renderTranscriptLines(segments)
+        let fullText = lines.joined(separator: "\n")
         let model = SystemLanguageModel(useCase: .general, guardrails: .permissiveContentTransformations)
         guard useAI, case .available = model.availability, !lines.isEmpty,
               let schema = try? notesSchema() else {
@@ -216,40 +332,16 @@ public enum MeetingSummarizer {
         for (idx, chunk) in chunks.enumerated() {
             let prompt = "Chunk \(idx + 1)/\(chunks.count) (\(metadata.appName)):\n\(chunk)"
             if let part = await generateStructured(model: model, instructions: chunkInstructions, prompt: prompt, schema: schema) {
-                chunkSummaries.append(part)
+                chunkSummaries.append(verifyNotes(part, sourceText: chunk))
             }
         }
 
-        guard !chunkSummaries.isEmpty else {
+        guard !chunkSummaries.isEmpty,
+              let merged = await treeMerge(parts: chunkSummaries, model: model, schema: schema) else {
             return buildMarkdownDocument(metadata: metadata, notes: fallbackNotes(from: segments, metadata: metadata), segments: segments)
         }
 
-        var finalNotes: MeetingNotesBody
-        if chunkSummaries.count == 1 {
-            finalNotes = chunkSummaries[0]
-        } else {
-            let maxMergeTok = max(1200, model.contextSize - 1400)
-            var keptParts: [String] = []
-            for (idx, c) in chunkSummaries.enumerated() {
-                let block = "Part \(idx + 1): \(c.tldr)\nPoints: \(c.pointsByPerson.joined(separator: "; "))\nDecisions: \(c.decisions.joined(separator: "; "))\nActions: \(c.actionItems.joined(separator: "; "))"
-                let candidate = (keptParts + [block]).joined(separator: "\n\n")
-                if await countTokens(candidate, model: model) <= maxMergeTok || keptParts.isEmpty {
-                    keptParts.append(block)
-                }
-            }
-            let mergePrompt = "Combine into cohesive final meeting notes:\n\n\(keptParts.joined(separator: "\n\n"))"
-            finalNotes = await generateStructured(model: model, instructions: mergeInstructions, prompt: mergePrompt, schema: schema)
-                ?? MeetingNotesBody(
-                    tldr: chunkSummaries.map(\.tldr).filter { !$0.isEmpty }.joined(separator: " "),
-                    pointsByPerson: chunkSummaries.flatMap(\.pointsByPerson),
-                    decisions: chunkSummaries.flatMap(\.decisions),
-                    actionItems: chunkSummaries.flatMap(\.actionItems)
-                )
-        }
-
-        finalNotes.pointsByPerson = dedupe(finalNotes.pointsByPerson)
-        finalNotes.decisions = dedupe(finalNotes.decisions)
-        finalNotes.actionItems = dedupe(finalNotes.actionItems)
+        var finalNotes = verifyNotes(merged, sourceText: fullText)
         if finalNotes.tldr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             finalNotes.tldr = fallbackNotes(from: segments, metadata: metadata).tldr
         }
@@ -357,7 +449,15 @@ public enum MeetingSummarizer {
     }
 
     private static func yamlQuoted(_ s: String) -> String {
-        let trimmed = s.replacingOccurrences(of: "\"", with: "'").replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.contains(":") || trimmed.contains("#") || trimmed.contains(",") ? "\"\(trimmed)\"" : trimmed
+        let trimmed = s.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let reserved: Set<String> = ["true", "false", "yes", "no", "on", "off", "null", ""]
+        let needsQuote = reserved.contains(trimmed.lowercased())
+            || trimmed.first.map({ "-*&!'>|@`".contains($0) }) == true
+            || trimmed.contains(where: { ":#[]{},".contains($0) })
+        return needsQuote ? "\"\(trimmed)\"" : trimmed
     }
 }

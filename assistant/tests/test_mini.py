@@ -276,6 +276,30 @@ class Meetings(unittest.TestCase):
         r_miss = mini.search_meetings("budget", speaker="Priya")
         self.assertIn("No meeting notes", r_miss)
 
+    def test_search_meetings_scales_beyond_25_files_and_long_transcripts(self):
+        import os, time
+        now = time.time()
+        for i in range(28):
+            p = mini.MEETINGS / f"2026-11-01-09{i:02d}-sync.md"
+            p.write_text(f"---\ndate: 2026-11-01\napp: Zoom\nspeakers: [You, Alex]\n---\n\nRoutine standup {i}.\n", encoding="utf-8")
+            os.utime(p, (now - i * 10, now - i * 10))
+        oldest = mini.MEETINGS / "2026-10-01-0900-old-deep.md"
+        long_pad = "\n".join([f"[00:{m:02d}] You: Filler status line {m} with extra context padding." for m in range(1, 260)])
+        oldest.write_text(f"---\ndate: 2026-10-01\napp: Zoom\nspeakers: [You, Neha]\n---\n\n{long_pad}\n[45:00] Neha: Also deploy kubernetes hotfix today.\n", encoding="utf-8")
+        os.utime(oldest, (now - 10_000, now - 10_000))
+        res = mini.search_meetings("kubernetes hotfix", speaker="Neha")
+        self.assertIn("2026-10-01-0900-old-deep.md", res)
+        self.assertEqual("No meeting notes matched 'also' for speaker 'Al'."[:25], mini.search_meetings("also", speaker="Al")[:25])
+        listing = mini.search_meetings("")
+        self.assertIn("Meeting notes", listing)
+        # Symlink to secret dir must never leak
+        secret_link = mini.MEETINGS / "2026-11-26-secret.md"
+        try:
+            secret_link.symlink_to(Path.home() / ".ssh")
+        except OSError:
+            pass
+        self.assertNotIn(".ssh", mini.search_meetings("ssh"))
+
     def test_search_meetings_empty_dir(self):
         shutil.rmtree(mini.MEETINGS, ignore_errors=True)
         self.assertIn("No meeting notes", mini.search_meetings("anything"))

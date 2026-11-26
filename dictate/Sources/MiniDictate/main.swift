@@ -97,6 +97,8 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     var meetingAXTimer: Timer?
     var meetingHints: [SpeakerHint] = []
     var activeMeetingCall: CallInfo?
+    var meetingStartedAt: Date?
+    var stoppingMeeting = false
     var renameWindow: RenameSpeakersWindow?
 
     // MARK: launch
@@ -118,6 +120,7 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                 guard let self else { return }
                 let wasRecording = self.recording
                 self.micOpen = false
+                self.meetingRecorder.setPausedForDictation(false)
                 if let old = self.recognizer.detach() { Task { await old.cancel() } }
                 if wasRecording {
                     self.recording = false; self.handsFree = false; self.countdown?.invalidate()
@@ -541,6 +544,7 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         }
         if !openMic() {
             recording = false; handsFree = false; countdown?.invalidate()
+            meetingRecorder.setPausedForDictation(false)
             savedFocusElement = nil; savedCursorContext = nil
             status = "Ready"
             hud.showNote("Couldn't start the microphone", seconds: 3)
@@ -557,10 +561,15 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return false }
         do {
             try recognizer.begin(vocab: vocab); micOpen = true; micRestarts = 0
+            if meetingRecorder.isRecording { meetingRecorder.setPausedForDictation(true) }
             watchMicrophone(session: recognizer.currentSession, attempt: 1)
             return true
         }
-        catch { diag("listening failed: \(error.localizedDescription)"); return false }
+        catch {
+            meetingRecorder.setPausedForDictation(false)
+            diag("listening failed: \(error.localizedDescription)")
+            return false
+        }
     }
 
     /// Throws away whatever was heard (tap, shortcut, Esc).
@@ -608,6 +617,7 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     func closeMic() {
         guard micOpen else { return }
         micOpen = false
+        if !recording { meetingRecorder.setPausedForDictation(false) }
         let session = recognizer.detach()          // detached now, so a new press can't be cancelled by this
         Task { await session?.cancel() }
     }
@@ -759,7 +769,27 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
 
     // MARK: - meetings
 
+    func applicationWillTerminate(_ notification: Notification) {
+        callMonitor.stop()
+        meetingTimer?.invalidate(); meetingTimer = nil
+        meetingAXTimer?.invalidate(); meetingAXTimer = nil
+        if let active = meetingRecorder.currentSession, !keepMeetingAudio {
+            try? FileManager.default.removeItem(at: active.folder)
+        }
+    }
+
+    func restoreMeetingHUDIfNeeded() {
+        guard !recording, meetingRecorder.isRecording, let session = meetingRecorder.currentSession else { return }
+        let elapsed = Int(Date().timeIntervalSince(meetingStartedAt ?? session.startedAt))
+        hud.showMeetingRecording(appName: session.appName, elapsedSeconds: elapsed) { [weak self] in self?.stopMeeting() }
+    }
+
     func configureMeetings() {
+        MeetingRecorder.pruneMeetingsFolder(keepAudio: keepMeetingAudio)
+        hud.onDidHide = { [weak self] in self?.restoreMeetingHUDIfNeeded() }
+        callMonitor.onCallOutputStateChanged = { [weak recorder = self.meetingRecorder] active in
+            recorder?.setCallOutputActive(active)
+        }
         callMonitor.onCallPrompt = { [weak self] call in
             DispatchQueue.main.async {
                 guard let self, self.autoDetectCalls, !self.meetingRecorder.isRecording, !self.recording else { return }
@@ -790,6 +820,13 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                 )
             }
         }
+        meetingRecorder.onError = { [weak self] msg in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                diag("meeting audio error: \(msg)")
+                if self.meetingRecorder.isRecording { self.hud.showNote("Meeting mic warning — check input", seconds: 3) }
+            }
+        }
         meetingRecorder.onLevel = { [weak self] l in
             DispatchQueue.main.async {
                 guard let self, self.meetingRecorder.isRecording, !self.recording else { return }
@@ -800,7 +837,7 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     }
 
     func startMeeting(mode: MeetingMode, call: CallInfo?) {
-        guard !meetingRecorder.isRecording else { return }
+        guard !meetingRecorder.isRecording, !stoppingMeeting else { return }
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else {
             hud.showSetup("Microphone is off", body: "Privacy & Security → Microphone → switch on “Mini Dictate”.",
                           button: "Open Settings", action: { [weak self] in
@@ -808,23 +845,23 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             return
         }
         let appName = mode == .inPerson ? "In-Person" : (call?.appName ?? "Call")
+        let activeOut = mode == .call ? callMonitor.isCallOutputRunning() : false
         do {
             _ = try meetingRecorder.start(mode: mode, appName: appName, bundleID: call?.bundleID,
-                                          activeOutputCheck: { [weak monitor = self.callMonitor] in
-                                              monitor?.isCallOutputRunning() ?? false
-                                          })
+                                          initialOutputActive: activeOut)
         } catch {
             diag("meeting start failed: \(error.localizedDescription)")
             hud.showNote("Couldn't start meeting recorder", seconds: 3)
             return
         }
+        let started = Date()
+        meetingStartedAt = started
         activeMeetingCall = call
         meetingHints = []
         status = "Meeting: \(appName)"
         refreshIcon()
         hud.showMeetingRecording(appName: appName, elapsedSeconds: 0) { [weak self] in self?.stopMeeting() }
 
-        let started = Date()
         meetingTimer?.invalidate()
         meetingTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             guard let self, self.meetingRecorder.isRecording else { self?.meetingTimer?.invalidate(); return }
@@ -834,19 +871,18 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
 
         meetingAXTimer?.invalidate()
         if let call {
+            let ownName = NSFullUserName()
             meetingAXTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
                 guard let self, self.meetingRecorder.isRecording else { self?.meetingAXTimer?.invalidate(); return }
                 let pid = call.pid
-                let bundle = call.bundleID
                 let offset = Date().timeIntervalSince(started)
                 Task.detached(priority: .utility) { [weak self] in
                     let texts = FocusProbe.sampleCallSpeakerTexts(pid: pid)
-                    guard let name = CallDetector.extractSpeakerHint(from: texts, ownName: nil) else { return }
+                    guard let name = CallDetector.extractSpeakerHint(from: texts, ownName: ownName) else { return }
                     DispatchQueue.main.async {
                         guard let self, self.meetingRecorder.isRecording else { return }
                         if self.meetingHints.last?.name != name || (offset - (self.meetingHints.last?.offsetSeconds ?? -9)) >= 1.5 {
                             self.meetingHints.append(SpeakerHint(offsetSeconds: offset, name: name))
-                            _ = bundle
                         }
                     }
                 }
@@ -856,17 +892,22 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     }
 
     func stopMeeting() {
+        guard !stoppingMeeting else { return }
+        stoppingMeeting = true
         meetingTimer?.invalidate(); meetingTimer = nil
         meetingAXTimer?.invalidate(); meetingAXTimer = nil
         let hints = meetingHints
         meetingHints = []
         activeMeetingCall = nil
+        meetingStartedAt = nil
         hud.showMeetingWorking("Saving meeting audio…")
         status = "Processing meeting…"
         refreshIcon()
-        Task {
-            let files = await meetingRecorder.stop()
+        Task { [weak self] in
+            guard let self else { return }
+            let files = await self.meetingRecorder.stop()
             await MainActor.run {
+                self.stoppingMeeting = false
                 self.refreshIcon()
                 if let files {
                     self.handleFinishedMeeting(files: files, hints: hints)
@@ -894,47 +935,52 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                 (try? await MeetingTranscriber.transcribeFile(oURL, trackSpeaker: "",
                                                               locale: locale, vocab: vocabSnapshot)) ?? []
             } else { [] }
-            await MeetingTranscriber.releaseModels()
+            let stillDictating = await MainActor.run { self?.recording ?? false }
+            if !stillDictating { await MeetingTranscriber.releaseModels() }
 
             let profiles = VoiceprintStore().load()
             let remoteAttributed: [TimedSegment]
             let youClean: [TimedSegment]
-            let remoteSamples: [Float]
+            var labelVectors: [String: [Float]] = [:]
 
             if files.mode == .call, let oURL = files.othersURL {
-                let youSamples = SpeakerClusterer.loadMono16k(files.youURL)
-                let oSamples = SpeakerClusterer.loadMono16k(oURL)
-                remoteSamples = oSamples
-                youClean = SpeakerClusterer.suppressEchoBleed(youSegments: youRaw, otherSegments: othersRaw,
-                                                                youSamples: youSamples, otherSamples: oSamples)
-                remoteAttributed = SpeakerClusterer.attributeRemoteTurns(segments: othersRaw, samples: oSamples,
-                                                                         hints: hints, savedProfiles: profiles)
+                do {
+                    let youSamples = SpeakerClusterer.loadMono16k(files.youURL)
+                    let oSamples = SpeakerClusterer.loadMono16k(oURL)
+                    youClean = SpeakerClusterer.suppressEchoBleed(youSegments: youRaw, otherSegments: othersRaw,
+                                                                    youSamples: youSamples, otherSamples: oSamples)
+                    remoteAttributed = SpeakerClusterer.attributeRemoteTurns(segments: othersRaw, samples: oSamples,
+                                                                             hints: hints, savedProfiles: profiles)
+                    for lbl in Set(remoteAttributed.map(\.speaker)) where !lbl.isEmpty {
+                        if let longest = remoteAttributed.filter({ $0.speaker == lbl }).max(by: { ($0.end - $0.start) < ($1.end - $1.start) }) {
+                            let vec = SpeakerClusterer.extractVector(samples: oSamples, startSec: longest.start, endSec: longest.end)
+                            if !vec.isEmpty { labelVectors[lbl] = vec }
+                        }
+                    }
+                }
             } else {
                 let youSamples = SpeakerClusterer.loadMono16k(files.youURL)
-                remoteSamples = youSamples
                 youClean = []
                 remoteAttributed = SpeakerClusterer.attributeRemoteTurns(segments: youRaw, samples: youSamples,
                                                                          hints: hints, savedProfiles: profiles)
+                for lbl in Set(remoteAttributed.map(\.speaker)) where !lbl.isEmpty {
+                    if let longest = remoteAttributed.filter({ $0.speaker == lbl }).max(by: { ($0.end - $0.start) < ($1.end - $1.start) }) {
+                        let vec = SpeakerClusterer.extractVector(samples: youSamples, startSec: longest.start, endSec: longest.end)
+                        if !vec.isEmpty { labelVectors[lbl] = vec }
+                    }
+                }
             }
 
             let merged = SpeakerClusterer.mergeTimeline(you: youClean, remote: remoteAttributed)
-            var builtVectors: [String: [Float]] = [:]
-            for lbl in Set(remoteAttributed.map(\.speaker)) where !lbl.isEmpty {
-                let turns = remoteAttributed.filter { $0.speaker == lbl }
-                if let longest = turns.max(by: { ($0.end - $0.start) < ($1.end - $1.start) }) {
-                    let vec = SpeakerClusterer.extractVector(samples: remoteSamples, startSec: longest.start, endSec: longest.end)
-                    if !vec.isEmpty { builtVectors[lbl] = vec }
-                }
-            }
-            let centroids = builtVectors
-
+            let centroids = labelVectors
             let genericLabels = Array(Set(remoteAttributed.map(\.speaker)))
                 .filter { $0.hasPrefix("Speaker ") }
-                .sorted()
+                .sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+            // Prompt Rename Speakers card cleanly when 2+ unresolved speakers (or single non-empty Speaker 1) exist.
             let renameCandidates: [String] = !genericLabels.isEmpty && !merged.isEmpty ? genericLabels : []
 
-            let finishPipeline: @MainActor ([String: String], Bool) -> Void = { [weak self] renameMap, saveSamples in
-                Task { [weak self] in
+            let finishPipeline: ([String: String], Bool) -> Void = { [weak self] renameMap, saveSamples in
+                Task.detached(priority: .userInitiated) {
                     if saveSamples {
                         let vp = VoiceprintStore()
                         for (oldLbl, newName) in renameMap where !newName.isEmpty {
@@ -951,8 +997,10 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                     }
                     let md = await MeetingSummarizer.summarizeToMarkdown(segments: finalSegs, metadata: meta, useAI: aiEnabled)
                     let savedURL = try? MeetingSummarizer.saveMarkdownNote(md, metadata: meta)
-                    if !keepAudio, savedURL != nil {
+                    if !keepAudio {
                         try? FileManager.default.removeItem(at: files.folder)
+                    } else {
+                        MeetingRecorder.pruneMeetingsFolder(keepAudio: true, maxKeptFolders: 10)
                     }
                     await MainActor.run {
                         guard let self else { return }
@@ -964,8 +1012,8 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                                 "Meeting notes saved",
                                 body: "\(savedURL.lastPathComponent)\n\(speakerSet.joined(separator: ", "))",
                                 button: "Open Note",
-                                action: { NSWorkspace.shared.open(savedURL); self.hud.hide() },
-                                second: ("Folder", { NSWorkspace.shared.open(MeetingSummarizer.archiveDirectory); self.hud.hide() })
+                                action: { [weak self] in NSWorkspace.shared.open(savedURL); self?.hud.hide() },
+                                second: ("Folder", { [weak self] in NSWorkspace.shared.open(MeetingSummarizer.archiveDirectory); self?.hud.hide() })
                             )
                         } else {
                             self.hud.showNote("Could not save meeting notes", seconds: 3)

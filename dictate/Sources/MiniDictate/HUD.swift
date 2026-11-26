@@ -18,6 +18,7 @@ final class DictateHUD: NSObject {
     private var secondary: (() -> Void)?
     private var hideTimer: Timer?
     private(set) var currentText = ""
+    var onDidHide: (() -> Void)?
 
     static let pillSize = NSSize(width: 300, height: 40)
     static let cardWidth: CGFloat = 400
@@ -68,6 +69,7 @@ final class DictateHUD: NSObject {
 
     func showListening(handsFree: Bool) {
         hideTimer?.invalidate()
+        primary = nil; secondary = nil
         currentText = ""
         label.stringValue = handsFree ? "Listening — tap Fn to stop" : "Listening…"
         label.textColor = .secondaryLabelColor
@@ -96,7 +98,7 @@ final class DictateHUD: NSObject {
 
     /// Pasted: a brief confirmation with a Copy button, in case the app ignored the paste.
     func showPasted(text: String, verified: Bool = true) {
-        currentText = text; primary = nil
+        currentText = text; primary = nil; secondary = nil
         label.stringValue = verified ? "Pasted" : "Sent · Copy if missing"; label.textColor = .labelColor
         timerLabel.stringValue = ""
         levels.showCheck()
@@ -108,7 +110,7 @@ final class DictateHUD: NSObject {
     func showText(_ text: String, title: String, seconds: Double = 20) {
         hideTimer?.invalidate()
         currentText = text
-        primary = nil
+        primary = nil; secondary = nil
         layoutCard(title: title, text: text, button: "Copy", second: nil)
         show()
         scheduleHide(after: seconds)
@@ -116,6 +118,7 @@ final class DictateHUD: NSObject {
 
     /// A short note in the pill (cancelled, nothing heard…).
     func showNote(_ text: String, seconds: Double = 1.8) {
+        primary = nil; secondary = nil
         label.stringValue = text; label.textColor = .secondaryLabelColor
         timerLabel.stringValue = ""
         levels.reset(); levels.color = .systemGray
@@ -155,6 +158,7 @@ final class DictateHUD: NSObject {
 
     func showMeetingWorking(_ statusText: String) {
         hideTimer?.invalidate()
+        primary = nil; secondary = nil
         label.stringValue = statusText
         label.textColor = .secondaryLabelColor
         timerLabel.stringValue = ""
@@ -163,7 +167,12 @@ final class DictateHUD: NSObject {
         show()
     }
 
-    func hide() { hideTimer?.invalidate(); panel.orderOut(nil) }
+    func hide() {
+        hideTimer?.invalidate()
+        primary = nil; secondary = nil
+        panel.orderOut(nil)
+        onDidHide?()
+    }
 
     // MARK: actions
 
@@ -297,7 +306,9 @@ final class RenameSpeakersWindow: NSObject, NSWindowDelegate {
     init(speakers: [String], onComplete: @escaping (_ mapping: [String: String], _ saveVoiceprints: Bool) -> Void) {
         self.onComplete = onComplete
         let rowH: CGFloat = 30
-        let contentH = CGFloat(speakers.count) * rowH + 92
+        let listH = CGFloat(speakers.count) * rowH
+        let visibleListH = min(max(listH, rowH), 300)
+        let contentH = visibleListH + 98
         let rect = NSRect(x: 0, y: 0, width: 340, height: contentH)
         window = NSWindow(contentRect: rect, styleMask: [.titled, .closable], backing: .buffered, defer: false)
         super.init()
@@ -313,17 +324,23 @@ final class RenameSpeakersWindow: NSObject, NSWindowDelegate {
         titleLbl.frame = NSRect(x: 16, y: contentH - 28, width: 308, height: 18)
         root.addSubview(titleLbl)
 
+        let scroll = NSScrollView(frame: NSRect(x: 16, y: 64, width: 308, height: visibleListH))
+        scroll.hasVerticalScroller = listH > visibleListH
+        scroll.drawsBackground = false
+        let docView = NSView(frame: NSRect(x: 0, y: 0, width: 292, height: listH))
         for (i, spk) in speakers.enumerated() {
-            let y = contentH - 58 - CGFloat(i) * rowH
+            let y = listH - CGFloat(i + 1) * rowH + 4
             let lbl = NSTextField(labelWithString: "\(spk) →")
-            lbl.frame = NSRect(x: 16, y: y + 3, width: 96, height: 18)
+            lbl.frame = NSRect(x: 0, y: y + 3, width: 96, height: 18)
             let tf = NSTextField(string: spk)
             tf.placeholderString = "Name (e.g. Priya)"
-            tf.frame = NSRect(x: 116, y: y, width: 208, height: 22)
-            root.addSubview(lbl)
-            root.addSubview(tf)
+            tf.frame = NSRect(x: 98, y: y, width: 192, height: 22)
+            docView.addSubview(lbl)
+            docView.addSubview(tf)
             fields.append((spk, tf))
         }
+        scroll.documentView = docView
+        root.addSubview(scroll)
 
         saveSamples.state = .on
         saveSamples.font = .systemFont(ofSize: 11)

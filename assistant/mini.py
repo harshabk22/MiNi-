@@ -565,7 +565,7 @@ def _passages(text: str, size: int = 450) -> list[str]:
     return [p for p in out if len(p) > 60]
 
 
-def _rank(passages: list[tuple[int, str]], query: str, k: int, per_source: int = 2, extra: str = "") -> list[tuple[int, str]]:
+def _rank(passages: list[tuple[int, str]], query: str, k: int, per_source: int = 2, extra: str = "", decay: bool = True) -> list[tuple[int, str]]:
     """BM25 over passages, tuned for search: joined-word matching ("dark hub" = "DarkHub"), an exact-phrase bonus,
     and a coverage penalty so a passage matching only one query word ("dark") can't win. Pure Python, no models."""
     import math
@@ -593,7 +593,7 @@ def _rank(passages: list[tuple[int, str]], query: str, k: int, per_source: int =
             s *= 0.25 + 0.75 * covered ** 2
         if phrase and phrase.search(p):
             s += 3.0
-        return s * (1.15 - 0.05 * src)
+        return s * (1.15 - 0.05 * src) if decay else s
     scored = sorted(((score(src, p, t), src, p) for src, p, t in docs), reverse=True)
     picked, count = [], {}
     # first pass: the best passage from each source (diversity), second pass: fill up with the best remaining
@@ -653,34 +653,85 @@ def web_search(query: str) -> str:
     return "\n".join(lines)[:3500]
 
 
+def _meeting_speakers(raw: str) -> set[str]:
+    """Extract speaker names from YAML frontmatter (`speakers: [...]`) and `[MM:SS] Name:` dialogue prefixes."""
+    names = set()
+    m = re.match(r"^---\s*\n(.*?)\n---", raw, re.S)
+    if m:
+        sp = re.search(r"^speakers:\s*\[([^\]]*)\]", m.group(1), re.M)
+        if sp:
+            for item in sp.group(1).split(","):
+                clean = item.strip().strip("\"'").lower()
+                if clean:
+                    names.add(clean)
+    for turn in re.findall(r"^\[\d{1,2}:\d{2}(?::\d{2})?\]\s+([^:\n]{1,40}):", raw, re.M):
+        clean = turn.strip().lower()
+        if clean:
+            names.add(clean)
+    return names
+
+
 def search_meetings(query: str, speaker: str = "", limit: int = 5) -> str:
     """Search Markdown meeting notes in ~/Documents/MiniMeetings by topic and optional speaker filter (pure Python)."""
+    if limit <= 0:
+        return "No meeting notes matched (limit <= 0)."
     root = MEETINGS
     if not root.exists():
         return f"No meeting notes folder yet ({_short(root)})."
-    files = sorted(root.glob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True)
-    if not files:
-        return f"No meeting notes found in {_short(root)}."
-    spk_low = speaker.strip().lower()
-    pool, docs = [], []
-    for p in files[:200]:
+    if STATE.get("web_used") and not _confirm_y("📖 Search local meeting notes (web content was read this turn):", _short(root)):
+        return DECLINED_MSG
+    candidates = []
+    for p in root.glob("*.md"):
         try:
-            raw = p.read_text(encoding="utf-8", errors="replace")
+            resolved = p.resolve(strict=True)
+            if not resolved.is_file() or _is_secret(resolved):
+                continue
+            candidates.append((resolved.stat().st_mtime, p, resolved))
         except OSError:
             continue
-        if spk_low and spk_low not in raw.lower():
+    if not candidates:
+        return f"No meeting notes found in {_short(root)}."
+    candidates.sort(key=lambda x: x[0], reverse=True)
+
+    spk_low = speaker.strip().lower()
+    pool, docs = [], []
+    for _, p, resolved in candidates[:200]:
+        try:
+            raw = resolved.read_text(encoding="utf-8", errors="replace")
+        except OSError:
             continue
+        if spk_low:
+            sp_set = _meeting_speakers(raw)
+            if not any(s == spk_low or spk_low in s.split() for s in sp_set):
+                continue
         idx = len(docs)
         docs.append((p, raw))
-        # Index frontmatter + summary headings closely alongside full body passages
-        for pass_txt in _passages(raw, size=450)[:30]:
+        # Chunk full Markdown cleanly (~450 chars) without dropping short trailing turns or bullets <= 60 chars.
+        chunk, chunks = "", []
+        for line in raw.splitlines():
+            clean_line = line.strip()
+            if not clean_line:
+                continue
+            if chunk and len(chunk) + len(clean_line) + 1 > 450:
+                chunks.append(chunk)
+                chunk = clean_line
+            else:
+                chunk = f"{chunk}\n{clean_line}" if chunk else clean_line
+        if chunk:
+            chunks.append(chunk)
+        for pass_txt in chunks:
             pool.append((idx, pass_txt))
-        if not _passages(raw, size=450) and raw.strip():
-            pool.append((idx, raw.strip()[:450]))
     if not docs:
         who = f" for speaker '{speaker}'" if spk_low else ""
         return f"No meeting notes matched '{query}'{who}."
-    best = _rank(pool, query, k=max(limit * 2, 6), per_source=2) if pool else [(0, docs[0][1][:400])]
+    if not _terms(query):
+        lines = [f"Meeting notes ({min(limit, len(docs))} of {len(docs)}):"]
+        for p, raw in docs[:limit]:
+            tldr_m = re.search(r"## TL;DR Summary\s*\n+(.+)", raw)
+            snippet = tldr_m.group(1).strip() if tldr_m else raw.strip().splitlines()[0][:140]
+            lines.append(f"\n• {_short(p)} — {snippet}")
+        return "\n".join(lines)[:3500]
+    best = _rank(pool, query, k=max(limit * 2, 6), per_source=2, decay=False) if pool else []
     used = []
     for src, _ in best:
         if src not in used:
@@ -1386,6 +1437,7 @@ def call_tool(name: str, args: dict) -> str:
             print(f"{DIM}  🧠 {res}{RESET}")
             return res
         if name == "search_meetings":
+            print(f"{DIM}  🗂 searching meeting notes: {args.get('query', '')}{RESET}")
             return search_meetings(args.get("query", ""), args.get("speaker", ""))
     except Exception as e:  # a broken tool must never crash the chat
         return f"Tool error: {e}"

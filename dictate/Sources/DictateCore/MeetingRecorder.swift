@@ -62,34 +62,74 @@ public final class MeetingRecorder: @unchecked Sendable {
         return base.appendingPathComponent("MiniDictate/meetings", isDirectory: true)
     }
 
-    public var onTapSilenceDetected: (@Sendable () -> Void)?
-    public var onLevel: (@Sendable (Float) -> Void)?
-    public var onError: (@Sendable (String) -> Void)?
+    /// Removes orphaned temporary folders on launch when keeping audio is off, or caps retained folders when on.
+    public static func pruneMeetingsFolder(keepAudio: Bool, maxKeptFolders: Int = 10, rootDirectory: URL? = nil) {
+        let root = rootDirectory ?? meetingsRoot
+        guard let items = try? FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey]) else { return }
+        let dirs = items.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true }
+            .sorted { $0.lastPathComponent > $1.lastPathComponent }
+        if !keepAudio {
+            for d in dirs { try? FileManager.default.removeItem(at: d) }
+        } else {
+            for old in dirs.dropFirst(maxKeptFolders) { try? FileManager.default.removeItem(at: old) }
+        }
+    }
+
+    public var onTapSilenceDetected: (@Sendable () -> Void)? {
+        get { lock.withLock { _onTapSilenceDetected } }
+        set { lock.withLock { _onTapSilenceDetected = newValue } }
+    }
+    public var onLevel: (@Sendable (Float) -> Void)? {
+        get { lock.withLock { _onLevel } }
+        set { lock.withLock { _onLevel = newValue } }
+    }
+    public var onError: (@Sendable (String) -> Void)? {
+        get { lock.withLock { _onError } }
+        set { lock.withLock { _onError = newValue } }
+    }
 
     private let lock = NSLock()
-    private let writeQueue = DispatchQueue(label: "local.mini.dictate.meeting.io", qos: .utility)
+    private let writeQueue = DispatchQueue(label: "local.mini.dictate.meeting.io", qos: .userInitiated)
+    private let tapQueue = DispatchQueue(label: "local.mini.dictate.meeting.tap", qos: .userInteractive)
+    private var _onTapSilenceDetected: (@Sendable () -> Void)?
+    private var _onLevel: (@Sendable (Float) -> Void)?
+    private var _onError: (@Sendable (String) -> Void)?
+
     private var session: MeetingSessionFiles?
+    private var stopping = false
     private var engine: AVAudioEngine?
-    private var micConverter: AVAudioConverter?
-    private var tapConverter: AVAudioConverter?
-    private var youFile: AVAudioFile?
-    private var othersFile: AVAudioFile?
+    private var configObserver: NSObjectProtocol?
+    private var pausedForDictation = false
+    private var callOutputActive = false
     private var tapID: AudioObjectID = kAudioObjectUnknown
     private var aggDeviceID: AudioObjectID = kAudioObjectUnknown
     private var ioProcID: AudioDeviceIOProcID?
-    private var pausedForDictation = false
-    private var tapPeaks: [Float] = []
-    private var silenceWarned = false
-    private var tapWarningArmed = true
+
+    // Owned strictly by `writeQueue` — zero lock contention in conversion or disk IO.
+    private var qYouFile: AVAudioFile?
+    private var qOthersFile: AVAudioFile?
+    private var qMicConverter: AVAudioConverter?
+    private var qTapConverter: AVAudioConverter?
+    private var qSessionStartNs: UInt64 = 0
+    private var qYouFramesWritten: Int = 0
+    private var qOthersFramesWritten: Int = 0
+    private var qZeroTapFrames: Int = 0
+    private var qSilenceWarned = false
+    private var qTapWarningArmed = true
 
     public init() {}
 
-    public var isRecording: Bool { lock.withLock { session != nil } }
+    public var isRecording: Bool { lock.withLock { session != nil && !stopping } }
     public var currentSession: MeetingSessionFiles? { lock.withLock { session } }
 
     /// Mutes mic ingestion (writing time-aligned zeros instead) while the user holds Fn for quick dictation.
     public func setPausedForDictation(_ paused: Bool) {
         lock.withLock { pausedForDictation = paused }
+    }
+
+    /// Updated off-thread by CallMonitor so tap silence detection never performs HAL IPC inside audio callbacks.
+    public func setCallOutputActive(_ active: Bool) {
+        lock.withLock { callOutputActive = active }
     }
 
     // MARK: - Pure Testable Helpers
@@ -105,6 +145,7 @@ public final class MeetingRecorder: @unchecked Sendable {
             ? existing
             : AVAudioConverter(from: buffer.format, to: targetFormat)
         guard let conv else { return (nil, existing) }
+        conv.downmix = true   // mix multi-channel audio instead of dropping non-left channels
         let ratio = targetFormat.sampleRate / max(1, buffer.format.sampleRate)
         let cap = max(64, AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 32)
         guard let out = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: cap) else { return (nil, conv) }
@@ -128,11 +169,15 @@ public final class MeetingRecorder: @unchecked Sendable {
     }
 
     public static func zeroedBuffer(matching buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
-        guard let z = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: buffer.frameLength) else { return nil }
-        z.frameLength = buffer.frameLength
+        zeroedBuffer(frameCount: Int(buffer.frameLength), format: buffer.format)
+    }
+
+    public static func zeroedBuffer(frameCount: Int, format: AVAudioFormat = targetFormat) -> AVAudioPCMBuffer? {
+        guard frameCount > 0, let z = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frameCount)) else { return nil }
+        z.frameLength = AVAudioFrameCount(frameCount)
         if let ch = z.floatChannelData {
             for c in 0..<Int(z.format.channelCount) {
-                memset(ch[c], 0, Int(z.frameLength) * MemoryLayout<Float>.size)
+                memset(ch[c], 0, frameCount * MemoryLayout<Float>.size)
             }
         }
         return z
@@ -146,9 +191,9 @@ public final class MeetingRecorder: @unchecked Sendable {
         return peak
     }
 
-    /// Detects denied System Audio Recording permission (which returns noErr and feeds exact digital silence).
-    public static func isSustainedDigitalSilence(peaks: [Float], activeOutput: Bool, minSamples: Int = 60) -> Bool {
-        activeOutput && peaks.count >= minSamples && peaks.allSatisfy { $0 == 0 }
+    /// Detects denied System Audio Recording permission (>= 3.0s = 48,000 samples of exact zeros while call output plays).
+    public static func isSustainedDigitalSilence(zeroFrames: Int, activeOutput: Bool, minFrames: Int = 48_000) -> Bool {
+        activeOutput && zeroFrames >= minFrames
     }
 
     public static func aggregateDeviceDescription(tapUUID: String, uid: String) -> [String: Any] {
@@ -200,16 +245,28 @@ public final class MeetingRecorder: @unchecked Sendable {
         return AVAudioFormat(streamDescription: &asbd)
     }
 
+    private static func nanosecondsToSeconds(_ startNs: UInt64, _ endNs: UInt64) -> Double {
+        guard endNs > startNs else { return 0 }
+        return Double(endNs - startNs) / 1_000_000_000.0
+    }
+
     // MARK: - Recording Lifecycle
 
     public func start(mode: MeetingMode, appName: String, bundleID: String?,
                       rootDirectory: URL? = nil,
-                      activeOutputCheck: (@Sendable () -> Bool)? = nil) throws -> MeetingSessionFiles {
-        guard !isRecording else {
+                      initialOutputActive: Bool = false) throws -> MeetingSessionFiles {
+        let canStart = lock.withLock { () -> Bool in
+            guard session == nil, !stopping else { return false }
+            return true
+        }
+        guard canStart else {
             throw NSError(domain: "MiniDictate.Meeting", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "A meeting recording is already in progress."])
         }
-        let id = ISO8601DateFormatter().string(from: Date()).replacingOccurrences(of: ":", with: "-")
+
+        let df = ISO8601DateFormatter()
+        df.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        let id = df.string(from: Date()).replacingOccurrences(of: ":", with: "-")
         let folder = (rootDirectory ?? Self.meetingsRoot).appendingPathComponent(id, isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
 
@@ -225,22 +282,30 @@ public final class MeetingRecorder: @unchecked Sendable {
             }
             let files = MeetingSessionFiles(id: id, folder: folder, youURL: youURL, othersURL: othersURL,
                                             mode: mode, appName: appName, bundleID: bundleID, startedAt: Date())
+            let t0Ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
 
             lock.withLock {
                 self.session = files
-                self.youFile = yFile
-                self.othersFile = oFile
-                self.micConverter = nil
-                self.tapConverter = nil
+                self.stopping = false
                 self.pausedForDictation = false
-                self.tapPeaks = []
-                self.silenceWarned = false
-                self.tapWarningArmed = (mode == .call)
+                self.callOutputActive = initialOutputActive
+            }
+            writeQueue.sync {
+                self.qYouFile = yFile
+                self.qOthersFile = oFile
+                self.qMicConverter = nil
+                self.qTapConverter = nil
+                self.qSessionStartNs = t0Ns
+                self.qYouFramesWritten = 0
+                self.qOthersFramesWritten = 0
+                self.qZeroTapFrames = 0
+                self.qSilenceWarned = false
+                self.qTapWarningArmed = (mode == .call)
             }
 
             try startMicrophone()
             if mode == .call {
-                try startSystemTap(bundleID: bundleID, activeOutputCheck: activeOutputCheck)
+                try startSystemTap()
             }
             return files
         } catch {
@@ -250,24 +315,26 @@ public final class MeetingRecorder: @unchecked Sendable {
     }
 
     public func stop() async -> MeetingSessionFiles? {
-        var finished = lock.withLock { () -> MeetingSessionFiles? in
-            guard var s = session else { return nil }
+        // Atomically claim session upfront so concurrent stop() calls are strictly idempotent.
+        let finished = lock.withLock { () -> MeetingSessionFiles? in
+            guard !stopping, var s = session else { return nil }
+            stopping = true
             s.endedAt = Date()
+            session = nil
             return s
         }
+        guard let finished else { return nil }
         teardownAudioHardware()
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-            writeQueue.async { cont.resume() }
+            writeQueue.async {
+                self.qYouFile = nil
+                self.qOthersFile = nil
+                self.qMicConverter = nil
+                self.qTapConverter = nil
+                cont.resume()
+            }
         }
-        lock.withLock {
-            youFile = nil
-            othersFile = nil
-            micConverter = nil
-            tapConverter = nil
-            session = nil
-        }
-        let fallbackEnd = Date()
-        if finished?.endedAt == nil { finished?.endedAt = fallbackEnd }
+        lock.withLock { stopping = false }
         return finished
     }
 
@@ -280,16 +347,18 @@ public final class MeetingRecorder: @unchecked Sendable {
     }
 
     private func cleanupSync(deleteFolder: Bool) {
-        let folder = lock.withLock { session?.folder }
+        let folder = lock.withLock { () -> URL? in
+            let f = session?.folder
+            session = nil
+            stopping = false
+            return f
+        }
         teardownAudioHardware()
         writeQueue.sync {
-            lock.withLock {
-                youFile = nil
-                othersFile = nil
-                micConverter = nil
-                tapConverter = nil
-                session = nil
-            }
+            qYouFile = nil
+            qOthersFile = nil
+            qMicConverter = nil
+            qTapConverter = nil
         }
         if deleteFolder, let folder {
             try? FileManager.default.removeItem(at: folder)
@@ -315,7 +384,20 @@ public final class MeetingRecorder: @unchecked Sendable {
         var tapErr: NSError?
         let installed = MDCatchException({
             input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
-                self?.handleMicBuffer(buffer)
+                guard let self else { return }
+                let capturedNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
+                let paused = self.lock.withLock { self.pausedForDictation }
+                if let copy = Self.copyAnyPCMBuffer(buffer) {
+                    if let levelCb = self.onLevel, let ch = copy.floatChannelData?[0], copy.frameLength > 0, !paused {
+                        var sum: Float = 0
+                        vDSP_svesq(ch, 1, &sum, vDSP_Length(copy.frameLength))
+                        let rms = (sum / Float(copy.frameLength)).squareRoot()
+                        levelCb(min(1, max(0, (20 * log10(max(rms, 1e-6)) + 50) / 40)))
+                    }
+                    self.writeQueue.async { [weak self] in
+                        self?.processMicOnWriteQueue(copy, capturedNs: capturedNs, paused: paused)
+                    }
+                }
             }
         }, &tapErr)
         guard installed else {
@@ -331,31 +413,58 @@ public final class MeetingRecorder: @unchecked Sendable {
             input.removeTap(onBus: 0)
             throw swiftErr ?? startErr ?? NSError(domain: "MiniDictate.Meeting", code: 4, userInfo: [NSLocalizedDescriptionKey: "Failed to start meeting mic engine."])
         }
-        lock.withLock { engine = eng }
+
+        let obs = NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: eng, queue: nil) { [weak self] _ in
+            guard let self, self.isRecording else { return }
+            self.writeQueue.async { [weak self] in
+                guard let self, self.isRecording else { return }
+                self.restartMicEngine()
+            }
+        }
+        lock.withLock {
+            if let oldObs = configObserver { NotificationCenter.default.removeObserver(oldObs) }
+            engine = eng
+            configObserver = obs
+        }
     }
 
-    private func handleMicBuffer(_ buffer: AVAudioPCMBuffer) {
-        if let onLevel, let ch = buffer.floatChannelData?[0], buffer.frameLength > 0 {
-            var sum: Float = 0
-            vDSP_svesq(ch, 1, &sum, vDSP_Length(buffer.frameLength))
-            let rms = (sum / Float(buffer.frameLength)).squareRoot()
-            onLevel(min(1, max(0, (20 * log10(max(rms, 1e-6)) + 50) / 40)))
+    private func restartMicEngine() {
+        let old = lock.withLock { () -> (AVAudioEngine?, NSObjectProtocol?) in
+            let r = (engine, configObserver)
+            engine = nil; configObserver = nil
+            return r
         }
-        let paused = lock.withLock { pausedForDictation }
-        let (converted, nextConv) = lock.withLock {
-            Self.convertTo16kMono(buffer, using: micConverter)
+        if let obs = old.1 { NotificationCenter.default.removeObserver(obs) }
+        if let eng = old.0 {
+            var ignore: NSError?
+            _ = MDCatchException({ eng.inputNode.removeTap(onBus: 0); eng.stop() }, &ignore)
         }
-        lock.withLock { if let nextConv { micConverter = nextConv } }
+        do {
+            try startMicrophone()
+        } catch {
+            onError?(error.localizedDescription)
+        }
+    }
+
+    private func processMicOnWriteQueue(_ buffer: AVAudioPCMBuffer, capturedNs: UInt64, paused: Bool) {
+        guard let file = qYouFile else { return }
+        let (converted, nextConv) = Self.convertTo16kMono(buffer, using: qMicConverter)
+        qMicConverter = nextConv
         guard let converted else { return }
+
+        // Pad any elapsed gap (e.g. startup skew or mic device change) so You & Others stay sample-aligned.
+        let elapsedSamples = Int(Self.nanosecondsToSeconds(qSessionStartNs, capturedNs) * 16_000)
+        let missing = elapsedSamples - qYouFramesWritten - Int(converted.frameLength)
+        if missing > 400 {
+            writeZeroFrames(min(missing, 16_000 * 60), to: file, counter: &qYouFramesWritten)
+        }
         let payload = paused ? (Self.zeroedBuffer(matching: converted) ?? converted) : converted
-        writeQueue.async { [weak self] in
-            guard let self else { return }
-            let file = self.lock.withLock { self.youFile }
-            try? file?.write(from: payload)
+        if (try? file.write(from: payload)) != nil {
+            qYouFramesWritten += Int(payload.frameLength)
         }
     }
 
-    private func startSystemTap(bundleID: String?, activeOutputCheck: (@Sendable () -> Bool)?) throws {
+    private func startSystemTap() throws {
         let myPID = NSRunningApplication.current.processIdentifier
         let excluded = Self.audioObjectIDs(forPIDs: [myPID])
         let desc = CATapDescription(monoGlobalTapButExcludeProcesses: excluded)
@@ -385,9 +494,10 @@ public final class MeetingRecorder: @unchecked Sendable {
                           userInfo: [NSLocalizedDescriptionKey: "Could not create tap aggregate device (\(aggStatus))."])
         }
 
+        // Passing `tapQueue` executes the block off the real-time HAL IO thread.
         var procID: AudioDeviceIOProcID?
-        let ioStatus = AudioDeviceCreateIOProcIDWithBlock(&procID, createdAgg, nil) { [weak self] _, inInputData, _, _, _ in
-            self?.handleTapAudioList(inInputData, format: format, activeOutputCheck: activeOutputCheck)
+        let ioStatus = AudioDeviceCreateIOProcIDWithBlock(&procID, createdAgg, tapQueue) { [weak self] _, inInputData, _, _, _ in
+            self?.handleTapAudioList(inInputData, format: format, capturedNs: clock_gettime_nsec_np(CLOCK_UPTIME_RAW))
         }
         guard ioStatus == noErr, let procID else {
             AudioHardwareDestroyAggregateDevice(createdAgg)
@@ -412,62 +522,95 @@ public final class MeetingRecorder: @unchecked Sendable {
         }
     }
 
-    private func handleTapAudioList(_ bufferListPtr: UnsafePointer<AudioBufferList>, format: AVAudioFormat,
-                                    activeOutputCheck: (@Sendable () -> Bool)?) {
-        let abList = bufferListPtr.pointee
-        guard abList.mNumberBuffers > 0 else { return }
-        let buf = abList.mBuffers
+    private func handleTapAudioList(_ bufferListPtr: UnsafePointer<AudioBufferList>, format: AVAudioFormat, capturedNs: UInt64) {
+        let srcList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: bufferListPtr))
+        guard let firstBuf = srcList.first, firstBuf.mDataByteSize > 0 else { return }
         let bytesPerFrame = max(1, Int(format.streamDescription.pointee.mBytesPerFrame))
-        let frames = Int(buf.mDataByteSize) / bytesPerFrame
-        guard frames > 0, let mData = buf.mData,
-              let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)) else { return }
+        let frames = Int(firstBuf.mDataByteSize) / bytesPerFrame
+        guard frames > 0, let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)) else { return }
         pcm.frameLength = AVAudioFrameCount(frames)
-        if let dst = pcm.audioBufferList.pointee.mBuffers.mData {
-            memcpy(dst, mData, Int(buf.mDataByteSize))
-        }
-
-        let peak = Self.peakAmplitude(pcm)
-        var fireSilence = false
-        lock.withLock {
-            if tapWarningArmed && !silenceWarned {
-                tapPeaks.append(peak)
-                if peak > 0 {
-                    tapWarningArmed = false
-                    tapPeaks.removeAll(keepingCapacity: false)
-                } else if tapPeaks.count >= 60 {
-                    let outActive = activeOutputCheck?() ?? false
-                    if Self.isSustainedDigitalSilence(peaks: tapPeaks, activeOutput: outActive, minSamples: 60) {
-                        silenceWarned = true
-                        fireSilence = true
-                    } else {
-                        tapPeaks.removeFirst(30)
-                    }
-                }
+        let dstList = UnsafeMutableAudioBufferListPointer(pcm.mutableAudioBufferList)
+        for i in 0..<min(srcList.count, dstList.count) {
+            let bytes = min(Int(srcList[i].mDataByteSize), Int(dstList[i].mDataByteSize))
+            if let srcData = srcList[i].mData, let dstData = dstList[i].mData, bytes > 0 {
+                memcpy(dstData, srcData, bytes)
             }
         }
-        if fireSilence { onTapSilenceDetected?() }
-
-        let (converted, nextConv) = lock.withLock {
-            Self.convertTo16kMono(pcm, using: tapConverter)
-        }
-        lock.withLock { if let nextConv { tapConverter = nextConv } }
-        guard let converted else { return }
         writeQueue.async { [weak self] in
-            guard let self else { return }
-            let file = self.lock.withLock { self.othersFile }
-            try? file?.write(from: converted)
+            self?.processTapOnWriteQueue(pcm, capturedNs: capturedNs)
         }
     }
 
+    private func processTapOnWriteQueue(_ pcm: AVAudioPCMBuffer, capturedNs: UInt64) {
+        guard let file = qOthersFile else { return }
+        let (converted, nextConv) = Self.convertTo16kMono(pcm, using: qTapConverter)
+        qTapConverter = nextConv
+        guard let converted else { return }
+
+        // Pad any startup/auto-start silence before the first remote audio buffer arrives.
+        let elapsedSamples = Int(Self.nanosecondsToSeconds(qSessionStartNs, capturedNs) * 16_000)
+        let missing = elapsedSamples - qOthersFramesWritten - Int(converted.frameLength)
+        if missing > 400 {
+            writeZeroFrames(min(missing, 16_000 * 300), to: file, counter: &qOthersFramesWritten)
+        }
+
+        let peak = Self.peakAmplitude(converted)
+        if qTapWarningArmed && !qSilenceWarned {
+            if peak > 0 {
+                qTapWarningArmed = false
+                qZeroTapFrames = 0
+            } else {
+                qZeroTapFrames += Int(converted.frameLength)
+                let outActive = lock.withLock { callOutputActive }
+                if Self.isSustainedDigitalSilence(zeroFrames: qZeroTapFrames, activeOutput: outActive) {
+                    qSilenceWarned = true
+                    onTapSilenceDetected?()
+                }
+            }
+        }
+
+        if (try? file.write(from: converted)) != nil {
+            qOthersFramesWritten += Int(converted.frameLength)
+        }
+    }
+
+    private func writeZeroFrames(_ count: Int, to file: AVAudioFile, counter: inout Int) {
+        var remaining = count
+        while remaining > 0 {
+            let chunk = min(remaining, 16_000)
+            guard let z = Self.zeroedBuffer(frameCount: chunk, format: Self.targetFormat),
+                  (try? file.write(from: z)) != nil else { break }
+            counter += chunk
+            remaining -= chunk
+        }
+    }
+
+    private static func copyAnyPCMBuffer(_ buffer: AVAudioPCMBuffer) -> AVAudioPCMBuffer? {
+        let frames = buffer.frameLength
+        guard frames > 0, let copy = AVAudioPCMBuffer(pcmFormat: buffer.format, frameCapacity: frames) else { return nil }
+        copy.frameLength = frames
+        let srcList = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: buffer.audioBufferList))
+        let dstList = UnsafeMutableAudioBufferListPointer(copy.mutableAudioBufferList)
+        for i in 0..<min(srcList.count, dstList.count) {
+            let bytes = min(Int(srcList[i].mDataByteSize), Int(dstList[i].mDataByteSize))
+            if let s = srcList[i].mData, let d = dstList[i].mData, bytes > 0 {
+                memcpy(d, s, bytes)
+            }
+        }
+        return copy
+    }
+
     private func teardownAudioHardware() {
-        let (eng, agg, proc, tap) = lock.withLock { () -> (AVAudioEngine?, AudioObjectID, AudioDeviceIOProcID?, AudioObjectID) in
-            let res = (engine, aggDeviceID, ioProcID, tapID)
+        let (eng, obs, agg, proc, tap) = lock.withLock { () -> (AVAudioEngine?, NSObjectProtocol?, AudioObjectID, AudioDeviceIOProcID?, AudioObjectID) in
+            let res = (engine, configObserver, aggDeviceID, ioProcID, tapID)
             engine = nil
+            configObserver = nil
             aggDeviceID = kAudioObjectUnknown
             ioProcID = nil
             tapID = kAudioObjectUnknown
             return res
         }
+        if let obs { NotificationCenter.default.removeObserver(obs) }
         if let eng {
             var ignore: NSError?
             _ = MDCatchException({

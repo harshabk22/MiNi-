@@ -298,13 +298,23 @@ expectTrue("converts 48k stereo buffers cleanly to 16k mono Float32 with convert
            && conv1.0!.format.sampleRate == 16000 && conv1.0!.format.channelCount == 1
            && conv1.0!.frameLength > 1200 && conv2.0!.frameLength >= 1550
            && MeetingRecorder.peakAmplitude(conv2.0!) > 0.1)
+let rightOnlyBuf = AVAudioPCMBuffer(pcmFormat: srcFmt, frameCapacity: 4800)!
+rightOnlyBuf.frameLength = 4800
+for i in 0..<4800 {
+    rightOnlyBuf.floatChannelData?[0][i] = 0
+    rightOnlyBuf.floatChannelData?[1][i] = 0.4
+}
+let mono1 = MeetingRecorder.convertTo16kMono(rightOnlyBuf, using: nil)
+let mono2 = MeetingRecorder.convertTo16kMono(rightOnlyBuf, using: mono1.1)
+expectTrue("convertTo16kMono downmixes right-only stereo channels instead of dropping them",
+           mono2.0 != nil && MeetingRecorder.peakAmplitude(mono2.0!) > 0.05)
 let muted = MeetingRecorder.zeroedBuffer(matching: conv1.0!)
 expectTrue("zeroedBuffer preserves aligned frame count with zero amplitude",
            muted != nil && muted!.frameLength == conv1.0!.frameLength && MeetingRecorder.peakAmplitude(muted!) == 0)
-expectTrue("detects sustained digital silence only when output is active and all zeros",
-           MeetingRecorder.isSustainedDigitalSilence(peaks: Array(repeating: 0, count: 60), activeOutput: true)
-           && !MeetingRecorder.isSustainedDigitalSilence(peaks: Array(repeating: 0, count: 60), activeOutput: false)
-           && !MeetingRecorder.isSustainedDigitalSilence(peaks: Array(repeating: 0, count: 59) + [0.01], activeOutput: true))
+expectTrue("detects sustained digital silence only after >= 3.0s (48000 samples) of zero frames with active output",
+           MeetingRecorder.isSustainedDigitalSilence(zeroFrames: 48_000, activeOutput: true)
+           && !MeetingRecorder.isSustainedDigitalSilence(zeroFrames: 48_000, activeOutput: false)
+           && !MeetingRecorder.isSustainedDigitalSilence(zeroFrames: 16_000, activeOutput: true))
 let aggDesc = MeetingRecorder.aggregateDeviceDescription(tapUUID: "TEST-TAP-UUID", uid: "TEST-AGG-UUID")
 expectTrue("aggregate device description wires private tap with auto-start",
            (aggDesc[kAudioAggregateDeviceTapAutoStartKey] as? Bool) == true
@@ -334,23 +344,41 @@ expect("extracts speaker name from Google Meet live caption",
 expect("extracts speaker name from active speaking badge",
        CallDetector.extractSpeakerHint(from: ["Rahul Verma is speaking", "Muted"], ownName: nil) ?? "",
        "Rahul Verma")
+expectTrue("excludes own name and UI colon labels from speaker hints, and resolves WebKit parent bundle",
+           CallDetector.extractSpeakerHint(from: ["Harsha: hello", "Status: Connected", "Note: Check log"], ownName: "Harsha") == nil
+           && CallDetector.parentAppBundleID(forProcessBundle: "com.apple.WebKit.WebContent") == "com.apple.Safari")
 print("— meeting transcriber & pure-Accelerate speaker clusterer —")
 expect("cleanSpacing collapses double spaces from time-indexed Speech runs",
        MeetingTranscriber.cleanSpacing("Let   us  ship   on Friday ."),
        "Let us ship on Friday .")
-let srSamples = (0..<16_000).map { sinf(Float($0) * 0.09) * 0.2 }
-let weakerDelayedBleed = [Float](repeating: 0, count: 320) + srSamples.dropLast(320).map { $0 * 0.4 }
-let youBleedSeg = [TimedSegment(start: 0.0, end: 1.0, text: "Let us ship on Friday.", speaker: "You")]
-let otherSeg = [TimedSegment(start: 0.0, end: 1.0, text: "Let us ship on Friday.", speaker: "")]
-let youIndependentSeg = [TimedSegment(start: 2.0, end: 3.0, text: "Sounds great to me.", speaker: "You")]
+// Causal acoustic echo: non-periodic noise/chirp on Track B at s0 arrives at mic (Track A) +40 ms LATER (640 samples)
+var chirpB = [Float](repeating: 0, count: 64_000)
+for i in 8000..<24_000 {
+    let t = Float(i - 8000)
+    chirpB[i] = (sinf(t * 0.04) * cosf(t * 0.007) + sinf(t * 0.13)) * 0.25
+}
+var causalBleedA = [Float](repeating: 0, count: 64_000)
+for i in 8640..<24_640 { causalBleedA[i] = chirpB[i - 640] * 0.45 }
+for i in 40_000..<56_000 { causalBleedA[i] = sinf(Float(i) * 0.07) * 0.35 }
+let youBleedSeg = [TimedSegment(start: 0.5, end: 1.5, text: "Let us ship on Friday.", speaker: "You")]
+let otherSeg = [TimedSegment(start: 0.5, end: 1.5, text: "Different words from ASR.", speaker: "")]
+let youIndependentSeg = [TimedSegment(start: 2.5, end: 3.5, text: "Sounds great to me.", speaker: "You")]
 let suppressed = SpeakerClusterer.suppressEchoBleed(
     youSegments: youBleedSeg + youIndependentSeg,
     otherSegments: otherSeg,
-    youSamples: weakerDelayedBleed,
-    otherSamples: srSamples
+    youSamples: causalBleedA,
+    otherSamples: chirpB
 )
-expectTrue("echo bleed gate suppresses mirrored Track A bleed while keeping independent user speech",
+expectTrue("echo bleed gate catches causal +40 ms non-periodic echo while preserving independent You speech",
            suppressed.count == 1 && suppressed.first?.text == "Sounds great to me.")
+
+// Single-speaker same-voice turns must NOT over-split due to CMVN zero-mean inversion
+let sameA = TimedSegment(start: 0.1, end: 1.2, text: "First point from one person.", speaker: "")
+let sameB = TimedSegment(start: 1.5, end: 2.6, text: "Second point from same person.", speaker: "")
+let sameSamples = chirpB.map { $0 }
+let homogeneous = SpeakerClusterer.attributeRemoteTurns(segments: [sameA, sameB], samples: sameSamples, hints: [], savedProfiles: [])
+expectTrue("single homogeneous voice stays merged as one speaker (not split by CMVN)",
+           Set(homogeneous.map(\.speaker)).count == 1)
 
 let vpURL = FileManager.default.temporaryDirectory.appendingPathComponent("mini-dictate-vp-test.json")
 try? FileManager.default.removeItem(at: vpURL)
@@ -371,8 +399,20 @@ expectTrue("applySpeakerRenames replaces remote label while keeping You",
            renamedSegs[0].speaker == "You" && renamedSegs[1].speaker == "Priya")
 let sampleLines = (1...20).map { "[00:\(String(format: "%02d", $0))] Priya: Detailed review point number \($0) covering release readiness and rollout steps." }
 let chunked = MeetingSummarizer.chunkTranscriptLinesSync(sampleLines, maxTokens: 120)
-expectTrue("chunkTranscriptLinesSync splits long transcripts cleanly without dropping lines",
-           chunked.count > 1 && chunked.joined(separator: "\n").contains("point number 20"))
+expectTrue("chunkTranscriptLinesSync splits long transcripts and single huge lines cleanly",
+           chunked.count > 1 && chunked.joined(separator: "\n").contains("point number 20")
+           && MeetingSummarizer.chunkTranscriptLinesSync([Array(repeating: "word", count: 500).joined(separator: " ")], maxTokens: 100).count >= 4)
+let escapedMeta = MeetingNoteMetadata(date: Date(timeIntervalSince1970: 1_764_115_200), durationSeconds: 185, appName: "Meet: Sync [Beta]", mode: .call, speakers: ["You", "Guest [Priya]"])
+let escapedDoc = MeetingSummarizer.buildMarkdownDocument(
+    metadata: escapedMeta,
+    notes: MeetingNotesBody(tldr: "Checked 5 items.", pointsByPerson: ["You: Checked 5 items"], decisions: ["Ship it"], actionItems: []),
+    segments: renamedSegs
+)
+expectTrue("YAML frontmatter escapes brackets and quotes cleanly",
+           escapedDoc.contains("app: \"Meet: Sync [Beta]\"") && escapedDoc.contains("\"Guest [Priya]\""))
+let fallbackOnly = await MeetingSummarizer.summarizeToMarkdown(segments: renamedSegs, metadata: escapedMeta, useAI: false)
+expectTrue("useAI: false produces clean fallback summary with full transcript preserved",
+           fallbackOnly.contains("AI summary unavailable") && fallbackOnly.contains("[00:06] Priya:"))
 let mdDoc = MeetingSummarizer.buildMarkdownDocument(
     metadata: MeetingNoteMetadata(date: Date(timeIntervalSince1970: 1_764_115_200), durationSeconds: 185, appName: "Zoom", mode: .call, speakers: ["You", "Priya"]),
     notes: MeetingNotesBody(tldr: "Agreed to freeze the schema.", pointsByPerson: ["You: Freeze schema", "Priya: Run backend tests"], decisions: ["Ship Friday"], actionItems: ["[Priya] → Update backend tests"]),

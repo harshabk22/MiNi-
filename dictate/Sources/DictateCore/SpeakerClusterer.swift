@@ -67,7 +67,7 @@ public enum SpeakerClusterer {
     private static let nMels = 24
     private static let nCeps = 16
 
-    // MARK: - Audio Loading & Echo Bleed Suppression
+    // MARK: - Audio Loading & Causal Echo Bleed Suppression
 
     public static func loadMono16k(_ url: URL) -> [Float] {
         guard let file = try? AVAudioFile(forReading: url), file.length > 0 else { return [] }
@@ -75,8 +75,11 @@ public enum SpeakerClusterer {
         let srcFmt = file.processingFormat
         let needsConvert = srcFmt.sampleRate != target.sampleRate || srcFmt.channelCount != 1
         let converter = needsConvert ? AVAudioConverter(from: srcFmt, to: target) : nil
+        converter?.downmix = true
         let chunkFrames: AVAudioFrameCount = 32_768
         var samples: [Float] = []
+        let expectedOut = Int(Double(file.length) * target.sampleRate / max(1, srcFmt.sampleRate)) + 1024
+        samples.reserveCapacity(max(0, min(expectedOut, 16_000 * 7200)))
 
         while file.framePosition < file.length {
             let remaining = AVAudioFrameCount(file.length - file.framePosition)
@@ -107,7 +110,7 @@ public enum SpeakerClusterer {
         return samples
     }
 
-    /// Suppresses Track A ("You") segments caused by speaker output bleeding back into the Mac mic.
+    /// Suppresses Track A ("You") segments caused by remote playback reaching the mic later (+0..80 ms causal delay).
     public static func suppressEchoBleed(youSegments: [TimedSegment], otherSegments: [TimedSegment],
                                          youSamples: [Float], otherSamples: [Float]) -> [TimedSegment] {
         guard !youSegments.isEmpty else { return [] }
@@ -119,28 +122,36 @@ public enum SpeakerClusterer {
 
     private static func isBleedSegment(_ seg: TimedSegment, youSamples: [Float], otherSamples: [Float],
                                        otherSegments: [TimedSegment]) -> Bool {
+        guard seg.start.isFinite, seg.end.isFinite else { return false }
         let s0 = max(0, Int(seg.start * sampleRate))
-        let s1 = min(youSamples.count, otherSamples.count, Int(seg.end * sampleRate))
-        let windowLen = min(4800, s1 - s0)
-        guard windowLen >= 400 else { return false }
+        let s1 = min(youSamples.count, Int(seg.end * sampleRate))
+        guard s1 - s0 >= 800 else { return false }
 
-        let aSlice = Array(youSamples[s0..<(s0 + windowLen)])
-        let bStart = max(0, s0 - 160)
-        let bEnd = min(otherSamples.count, s0 + windowLen + 1280)
-        guard bEnd - bStart >= windowLen else { return false }
+        // Probe near the most energetic window inside the turn so leading silence/overlap doesn't hide real speech or bleed.
+        let winLen = min(3200, s1 - s0)
+        var bestWinStart = s0
+        var bestEnergy: Float = 0
+        for pos in stride(from: s0, through: max(s0, s1 - winLen), by: 800) {
+            let e = rms(Array(youSamples[pos..<(pos + winLen)]))
+            if e > bestEnergy { bestEnergy = e; bestWinStart = pos }
+        }
+        let rmsA = bestEnergy
+        guard rmsA > 0.002 else { return false }
+
+        // Causal speaker-to-mic propagation: `other` played 0..80 ms (1280 samples) EARLIER than `you` recorded it.
+        let bStart = max(0, bestWinStart - 1280)
+        let bEnd = min(otherSamples.count, bestWinStart + winLen + 160)
+        guard bEnd - bStart >= winLen else { return false }
+        let aSlice = Array(youSamples[bestWinStart..<(bestWinStart + winLen)])
         let bSlice = Array(otherSamples[bStart..<bEnd])
 
-        let rmsA = rms(aSlice)
-        let rmsB = rms(Array(otherSamples[s0..<(s0 + windowLen)]))
-        guard rmsB > rmsA * 0.45, rmsB > 0.005 else { return false }
-
-        let maxCorr = maxLagCorrelation(sigA: aSlice, refB: bSlice, step: 16)
-        if rmsB > rmsA * 0.85 && maxCorr >= 0.45 { return true }
+        let (maxCorr, bestRmsB) = causalCorrelation(sigA: aSlice, refB: bSlice, step: 4)
+        if bestRmsB > rmsA * 0.85 && maxCorr >= 0.45 { return true }
 
         let overlappingOther = otherSegments.filter { o in
             o.end >= seg.start - 0.8 && o.start <= seg.end + 0.8
         }.map(\.text).joined(separator: " ")
-        return tokenJaccard(seg.text, overlappingOther) >= 0.65
+        return tokenJaccard(seg.text, overlappingOther) >= 0.65 && bestRmsB > rmsA * 0.45
     }
 
     private static func rms(_ x: [Float]) -> Float {
@@ -150,28 +161,35 @@ public enum SpeakerClusterer {
         return (ss / Float(x.count)).squareRoot()
     }
 
-    private static func maxLagCorrelation(sigA: [Float], refB: [Float], step: Int) -> Float {
-        let len = min(sigA.count, 3200)
-        guard len > 0 else { return 0 }
+    private static func causalCorrelation(sigA: [Float], refB: [Float], step: Int) -> (corr: Float, alignedRmsB: Float) {
+        let len = sigA.count
+        guard len > 0 else { return (0, 0) }
         var ssA: Float = 0
         vDSP_svesq(sigA, 1, &ssA, vDSP_Length(len))
-        guard ssA > 1e-8 else { return 0 }
+        guard ssA > 1e-8 else { return (0, 0) }
 
-        var best: Float = 0
-        let maxLag = max(0, refB.count - len)
+        var bestCorr: Float = 0
+        var bestRmsB: Float = 0
+        let maxOffset = max(0, refB.count - len)
         sigA.withUnsafeBufferPointer { aPtr in
             refB.withUnsafeBufferPointer { bPtr in
-                for lag in stride(from: 0, through: maxLag, by: max(1, step)) {
+                for off in stride(from: 0, through: maxOffset, by: max(1, step)) {
                     var dot: Float = 0
                     var ssB: Float = 0
-                    vDSP_dotpr(aPtr.baseAddress!, 1, bPtr.baseAddress! + lag, 1, &dot, vDSP_Length(len))
-                    vDSP_svesq(bPtr.baseAddress! + lag, 1, &ssB, vDSP_Length(len))
+                    vDSP_dotpr(aPtr.baseAddress!, 1, bPtr.baseAddress! + off, 1, &dot, vDSP_Length(len))
+                    vDSP_svesq(bPtr.baseAddress! + off, 1, &ssB, vDSP_Length(len))
                     let denom = (ssA * ssB).squareRoot()
-                    if denom > 1e-8 { best = max(best, abs(dot) / denom) }
+                    if denom > 1e-8 {
+                        let c = abs(dot) / denom
+                        if c > bestCorr {
+                            bestCorr = c
+                            bestRmsB = (ssB / Float(len)).squareRoot()
+                        }
+                    }
                 }
             }
         }
-        return best
+        return (bestCorr, bestRmsB)
     }
 
     private static func tokenJaccard(_ a: String, _ b: String) -> Double {
@@ -183,7 +201,8 @@ public enum SpeakerClusterer {
     // MARK: - Accelerate MFCC + Pitch F0 Extraction & Clustering
 
     struct TurnFeatures {
-        let frames: [[Float]]
+        let frameCount: Int
+        let frameSum: [Float]
         let rawCentroid: [Float]
         var cmvnCentroid: [Float] = []
         var hintName: String?
@@ -193,6 +212,7 @@ public enum SpeakerClusterer {
         let fb: [[Float]]
         let dct: [[Float]]
         let win: [Float]
+        let dft: vDSP_DFT_Setup?
         init() {
             let sr = Float(SpeakerClusterer.sampleRate)
             func hzToMel(_ f: Float) -> Float { 2595 * log10f(1 + f / 700) }
@@ -217,69 +237,85 @@ public enum SpeakerClusterer {
             var w = [Float](repeating: 0, count: nfft)
             vDSP_hann_window(&w, vDSP_Length(nfft), Int32(vDSP_HANN_NORM))
             self.fb = builtFB; self.dct = builtDCT; self.win = w
+            self.dft = vDSP_DFT_zop_CreateSetup(nil, UInt(nfft), .FORWARD)
         }
+        deinit { if let dft { vDSP_DFT_DestroySetup(dft) } }
     }
 
     private static let dspCache = FilterbankCache()
+    private static let dftQueue = DispatchQueue(label: "local.mini.dictate.dsp")
 
     public static func extractVector(samples: [Float], startSec: TimeInterval, endSec: TimeInterval) -> [Float] {
-        extractFrames(samples: samples, startSec: startSec, endSec: endSec).first.map { _ in
-            let frames = extractFrames(samples: samples, startSec: startSec, endSec: endSec)
-            return meanNormalized(frames)
-        } ?? []
+        let stats = extractStats(samples: samples, startSec: startSec, endSec: endSec)
+        guard stats.count > 0 else { return [] }
+        var v = stats.sum
+        var c = Float(stats.count)
+        vDSP_vsdiv(v, 1, &c, &v, 1, vDSP_Length(v.count))
+        normalizeL2(&v)
+        return v
     }
 
-    private static func extractFrames(samples: [Float], startSec: TimeInterval, endSec: TimeInterval) -> [[Float]] {
+    private static func extractStats(samples: [Float], startSec: TimeInterval, endSec: TimeInterval) -> (count: Int, sum: [Float]) {
+        guard startSec.isFinite, endSec.isFinite else { return (0, []) }
         let s0 = max(0, Int(startSec * sampleRate))
         let s1 = min(samples.count, Int(endSec * sampleRate))
-        guard s1 - s0 >= nfft, let dft = vDSP_DFT_zop_CreateSetup(nil, UInt(nfft), .FORWARD) else { return [] }
-        defer { vDSP_DFT_DestroySetup(dft) }
+        let dims = nCeps + 1
+        guard s1 - s0 >= nfft, let dft = dspCache.dft else { return (0, []) }
 
-        let im = [Float](repeating: 0, count: nfft)
-        let cache = dspCache
-        var frames: [[Float]] = []
-        var x = [Float](repeating: 0, count: nfft)
-        var outR = [Float](repeating: 0, count: nfft)
-        var outI = [Float](repeating: 0, count: nfft)
-        var powSpec = [Float](repeating: 0, count: nfft / 2 + 1)
-        var melE = [Float](repeating: 0, count: nMels)
+        return dftQueue.sync {
+            let im = [Float](repeating: 0, count: nfft)
+            let cache = dspCache
+            var count = 0
+            var sum = [Float](repeating: 0, count: dims)
+            var x = [Float](repeating: 0, count: nfft)
+            var outR = [Float](repeating: 0, count: nfft)
+            var outI = [Float](repeating: 0, count: nfft)
+            var powSpec = [Float](repeating: 0, count: nfft / 2 + 1)
+            var melE = [Float](repeating: 0, count: nMels)
+            var ceps = [Float](repeating: 0, count: dims)
 
-        samples.withUnsafeBufferPointer { bufPtr in
-            let base = bufPtr.baseAddress!
-            for start in stride(from: s0, to: s1 - nfft, by: hop) {
-                vDSP_vmul(base + start, 1, cache.win, 1, &x, 1, vDSP_Length(nfft))
-                var ss: Float = 0
-                vDSP_svesq(x, 1, &ss, vDSP_Length(nfft))
-                guard (ss / Float(nfft)).squareRoot() >= 0.015 else { continue }
+            samples.withUnsafeBufferPointer { bufPtr in
+                let base = bufPtr.baseAddress!
+                for start in stride(from: s0, through: s1 - nfft, by: hop) {
+                    vDSP_vmul(base + start, 1, cache.win, 1, &x, 1, vDSP_Length(nfft))
+                    var ss: Float = 0
+                    vDSP_svesq(x, 1, &ss, vDSP_Length(nfft))
+                    guard (ss / Float(nfft)).squareRoot() >= 0.015 else { continue }
 
-                vDSP_DFT_Execute(dft, x, im, &outR, &outI)
-                for k in 0...(nfft / 2) { powSpec[k] = outR[k] * outR[k] + outI[k] * outI[k] }
-                for m in 0..<nMels {
-                    var e: Float = 0
-                    vDSP_dotpr(powSpec, 1, cache.fb[m], 1, &e, vDSP_Length(nfft / 2 + 1))
-                    melE[m] = logf(max(e, 1e-6))
-                }
-                var ceps = [Float](repeating: 0, count: nCeps + 1)
-                for c in 0..<nCeps {
-                    vDSP_dotpr(melE, 1, cache.dct[c], 1, &ceps[c], vDSP_Length(nMels))
-                }
-                // Normalized autocorrelation F0 estimate (70..350 Hz at 16 kHz)
-                var bestLag = 100
-                var bestR: Float = -1
-                x.withUnsafeBufferPointer { xp in
-                    let p = xp.baseAddress!
-                    for lag in 45...228 {
-                        var r: Float = 0
-                        vDSP_dotpr(p, 1, p + lag, 1, &r, vDSP_Length(nfft - lag))
-                        if r > bestR { bestR = r; bestLag = lag }
+                    vDSP_DFT_Execute(dft, x, im, &outR, &outI)
+                    for k in 0...(nfft / 2) { powSpec[k] = outR[k] * outR[k] + outI[k] * outI[k] }
+                    for m in 0..<nMels {
+                        var e: Float = 0
+                        vDSP_dotpr(powSpec, 1, cache.fb[m], 1, &e, vDSP_Length(nfft / 2 + 1))
+                        melE[m] = logf(max(e, 1e-6))
                     }
+                    for c in 0..<nCeps {
+                        vDSP_dotpr(melE, 1, cache.dct[c], 1, &ceps[c], vDSP_Length(nMels))
+                    }
+
+                    // Properly normalized autocorrelation for F0 (70..350 Hz at 16 kHz) without high-freq length bias.
+                    var bestLag = 100
+                    var bestNormR: Float = -1
+                    x.withUnsafeBufferPointer { xp in
+                        let p = xp.baseAddress!
+                        for lag in 45...228 {
+                            let overlap = vDSP_Length(nfft - lag)
+                            var r: Float = 0, ssH: Float = 0, ssT: Float = 0
+                            vDSP_dotpr(p, 1, p + lag, 1, &r, overlap)
+                            vDSP_svesq(p, 1, &ssH, overlap)
+                            vDSP_svesq(p + lag, 1, &ssT, overlap)
+                            let normR = r / max((ssH * ssT).squareRoot(), 1e-8)
+                            if normR > bestNormR { bestNormR = normR; bestLag = lag }
+                        }
+                    }
+                    let f0Scaled = (16_000.0 / Float(bestLag) - 150.0) / 50.0
+                    ceps[nCeps] = bestNormR > 0.35 ? f0Scaled * 4.0 : 0
+                    vDSP_vadd(sum, 1, ceps, 1, &sum, 1, vDSP_Length(dims))
+                    count += 1
                 }
-                let f0Scaled = (16_000.0 / Float(bestLag) - 150.0) / 50.0
-                ceps[nCeps] = bestR > 0.25 * ss ? f0Scaled * 4.0 : 0
-                frames.append(ceps)
             }
+            return (count, sum)
         }
-        return frames
     }
 
     static func normalizeL2(_ v: inout [Float]) {
@@ -288,17 +324,6 @@ public enum SpeakerClusterer {
         vDSP_svesq(v, 1, &ss, vDSP_Length(v.count))
         var norm = ss.squareRoot()
         if norm > 1e-6 { vDSP_vsdiv(v, 1, &norm, &v, 1, vDSP_Length(v.count)) }
-    }
-
-    private static func meanNormalized(_ frames: [[Float]]) -> [Float] {
-        guard let first = frames.first else { return [] }
-        let dims = first.count
-        var mean = [Float](repeating: 0, count: dims)
-        for f in frames { vDSP_vadd(mean, 1, f, 1, &mean, 1, vDSP_Length(dims)) }
-        var n = Float(frames.count)
-        vDSP_vsdiv(mean, 1, &n, &mean, 1, vDSP_Length(dims))
-        normalizeL2(&mean)
-        return mean
     }
 
     public static func cosine(_ a: [Float], _ b: [Float]) -> Float {
@@ -314,15 +339,20 @@ public enum SpeakerClusterer {
                                             defaultLabel: String = "Speaker 1") -> [TimedSegment] {
         guard !segments.isEmpty else { return [] }
         var features: [TurnFeatures] = segments.map { seg in
-            let frames = extractFrames(samples: samples, startSec: seg.start, endSec: seg.end)
-            let raw = meanNormalized(frames)
-            let matchedHints = Set(hints.filter { $0.offsetSeconds >= seg.start - 1.5 && $0.offsetSeconds <= seg.end + 0.5 }.map(\.name))
-            return TurnFeatures(frames: frames, rawCentroid: raw, hintName: matchedHints.count == 1 ? matchedHints.first : nil)
+            let stats = extractStats(samples: samples, startSec: seg.start, endSec: seg.end)
+            var raw = stats.sum
+            if stats.count > 0 {
+                var c = Float(stats.count)
+                vDSP_vsdiv(raw, 1, &c, &raw, 1, vDSP_Length(raw.count))
+                normalizeL2(&raw)
+            }
+            let matchedHints = Set(hints.filter { $0.offsetSeconds >= seg.start - 0.3 && $0.offsetSeconds <= seg.end + 0.2 }.map(\.name))
+            return TurnFeatures(frameCount: stats.count, frameSum: stats.sum, rawCentroid: raw,
+                                hintName: matchedHints.count == 1 ? matchedHints.first : nil)
         }
 
-        let voicedIndices = features.indices.filter { features[$0].frames.count >= 25 }
-        let allFrames = voicedIndices.flatMap { features[$0].frames }
-        guard voicedIndices.count >= 2, let firstFrame = allFrames.first else {
+        let voicedIndices = features.indices.filter { features[$0].frameCount >= 25 }
+        guard voicedIndices.count >= 2, let dims = features[voicedIndices[0]].frameSum.count as Int?, dims > 0 else {
             return segments.enumerated().map { idx, seg in
                 var copy = seg
                 copy.speaker = features[idx].hintName ?? matchVoiceprint(features[idx].rawCentroid, in: savedProfiles) ?? defaultLabel
@@ -330,34 +360,14 @@ public enum SpeakerClusterer {
             }
         }
 
-        // Compute CMVN global mean across voiced turns on this track to strip room/device EQ bias.
-        let dims = firstFrame.count
-        var globalMean = [Float](repeating: 0, count: dims)
-        for f in allFrames { vDSP_vadd(globalMean, 1, f, 1, &globalMean, 1, vDSP_Length(dims)) }
-        var total = Float(allFrames.count)
-        vDSP_vsdiv(globalMean, 1, &total, &globalMean, 1, vDSP_Length(dims))
-
-        for i in features.indices where !features[i].frames.isEmpty {
-            var m = [Float](repeating: 0, count: dims)
-            var centered = [Float](repeating: 0, count: dims)
-            for f in features[i].frames {
-                vDSP_vsub(globalMean, 1, f, 1, &centered, 1, vDSP_Length(dims))
-                vDSP_vadd(m, 1, centered, 1, &m, 1, vDSP_Length(dims))
-            }
-            var n = Float(features[i].frames.count)
-            vDSP_vsdiv(m, 1, &n, &m, 1, vDSP_Length(dims))
-            normalizeL2(&m)
-            features[i].cmvnCentroid = m
-        }
-
-        // Guard against over-splitting 1-on-1 calls when all voiced turns sound homogeneous.
-        var minPairCos: Float = 1.0
+        // Guard against over-splitting 1-on-1 calls BEFORE CMVN mean subtraction (same speaker yields negative CMVN cosine).
+        var minRawPairCos: Float = 1.0
         for a in voicedIndices {
             for b in voicedIndices where b > a {
-                minPairCos = min(minPairCos, cosine(features[a].cmvnCentroid, features[b].cmvnCentroid))
+                minRawPairCos = min(minRawPairCos, cosine(features[a].rawCentroid, features[b].rawCentroid))
             }
         }
-        guard minPairCos < 0.0 else {
+        guard minRawPairCos < 0.85 else {
             let sharedName = features.compactMap(\.hintName).first
                 ?? features.compactMap { matchVoiceprint($0.rawCentroid, in: savedProfiles) }.first
                 ?? defaultLabel
@@ -368,7 +378,26 @@ public enum SpeakerClusterer {
             }
         }
 
-        // Agglomerative cosine clustering over voiced turns (merge closest while similarity >= 0.10).
+        // Compute CMVN global mean directly from per-turn sums: O(turns) RAM instead of storing all frames.
+        var totalFrames = 0
+        var globalMean = [Float](repeating: 0, count: dims)
+        for i in voicedIndices {
+            totalFrames += features[i].frameCount
+            vDSP_vadd(globalMean, 1, features[i].frameSum, 1, &globalMean, 1, vDSP_Length(dims))
+        }
+        var totalF = Float(max(1, totalFrames))
+        vDSP_vsdiv(globalMean, 1, &totalF, &globalMean, 1, vDSP_Length(dims))
+
+        for i in features.indices where features[i].frameCount > 0 {
+            var turnMean = [Float](repeating: 0, count: dims)
+            var nf = Float(features[i].frameCount)
+            vDSP_vsdiv(features[i].frameSum, 1, &nf, &turnMean, 1, vDSP_Length(dims))
+            var centered = [Float](repeating: 0, count: dims)
+            vDSP_vsub(globalMean, 1, turnMean, 1, &centered, 1, vDSP_Length(dims))
+            normalizeL2(&centered)
+            features[i].cmvnCentroid = centered
+        }
+
         var clusters: [[Int]] = voicedIndices.map { [$0] }
         while clusters.count > 1 {
             var bestI = 0, bestJ = 1
@@ -405,7 +434,6 @@ public enum SpeakerClusterer {
             for m in members { assigned[m] = clusterLabels[cIdx] }
         }
 
-        // Attach short (< 0.25s) unclustered segments to nearest CMVN cluster centroid or neighboring turn.
         return segments.indices.map { i in
             var seg = segments[i]
             if let explicit = features[i].hintName {
@@ -459,7 +487,7 @@ public enum SpeakerClusterer {
             if var prev = out.last, prev.speaker == seg.speaker, seg.start - prev.end < 1.2 {
                 prev = TimedSegment(start: prev.start, end: max(prev.end, seg.end),
                                     text: SpeechEngine.join(prev.text, seg.text),
-                                    alternatives: prev.alternatives + seg.alternatives,
+                                    alternatives: Array((prev.alternatives + seg.alternatives).prefix(6)),
                                     speaker: prev.speaker)
                 out[out.count - 1] = prev
             } else {

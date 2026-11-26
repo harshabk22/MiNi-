@@ -167,7 +167,19 @@ public enum FocusProbe {
     public static func sampleCallSpeakerTexts(pid: pid_t, limit: Int = 80) -> [String] {
         guard AXIsProcessTrusted(), pid > 0, !Paster.isSecureInputActive else { return [] }
         let appEl = prepareAppElement(pid)
-        guard let root = element(appEl, kAXFocusedWindowAttribute) else { return [] }
+        // Prefer any window whose title looks like a meeting (handles user switching to another browser window).
+        var root: AXUIElement?
+        var winRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winRef) == .success,
+           let wins = winRef as? [AXUIElement] {
+            for w in wins.prefix(8) {
+                AXUIElementSetMessagingTimeout(w, 0.08)
+                if let t = string(w, kAXTitleAttribute), CallDetector.isMeetingWindowTitle(t) {
+                    root = w; break
+                }
+            }
+        }
+        guard let root = root ?? element(appEl, kAXFocusedWindowAttribute) else { return [] }
         var queue = [root]
         var seen = 0
         var out: [String] = []

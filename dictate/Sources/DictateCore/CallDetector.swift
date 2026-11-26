@@ -42,14 +42,14 @@ public enum CallDetector {
         "com.hnc.Discord": "Discord",
     ]
 
-    public static let browserPrefixes: [(prefix: String, displayName: String)] = [
-        ("com.google.Chrome", "Google Chrome"),
-        ("com.apple.Safari", "Safari"),
-        ("com.apple.WebKit", "Safari"),
-        ("company.thebrowser.Browser", "Arc"),
-        ("com.brave.Browser", "Brave"),
-        ("org.mozilla.firefox", "Firefox"),
-        ("com.microsoft.edgemac", "Microsoft Edge"),
+    public static let browserPrefixes: [(prefix: String, parentBundleID: String, displayName: String)] = [
+        ("com.google.Chrome", "com.google.Chrome", "Google Chrome"),
+        ("com.apple.Safari", "com.apple.Safari", "Safari"),
+        ("com.apple.WebKit", "com.apple.Safari", "Safari"),
+        ("company.thebrowser.Browser", "company.thebrowser.Browser", "Arc"),
+        ("com.brave.Browser", "com.brave.Browser", "Brave"),
+        ("org.mozilla.firefox", "org.mozilla.firefox", "Firefox"),
+        ("com.microsoft.edgemac", "com.microsoft.edgemac", "Microsoft Edge"),
     ]
 
     private static let meetingTitleTokens = [
@@ -61,7 +61,13 @@ public enum CallDetector {
         "you", "me", "host", "co-host", "guest", "speaker", "muted", "unmuted", "speaking",
         "turn", "audio", "video", "chat", "participants", "settings", "unknown", "everyone",
         "present", "presenting", "recording", "captions", "live", "more", "options",
+        "status", "note", "notes", "subject", "time", "duration", "elapsed", "warning",
+        "error", "info", "google", "meet", "zoom", "microsoft", "teams",
     ]
+
+    public static func parentAppBundleID(forProcessBundle rawBundle: String) -> String? {
+        browserPrefixes.first(where: { rawBundle.hasPrefix($0.prefix) })?.parentBundleID
+    }
 
     public static func isMeetingWindowTitle(_ title: String?) -> Bool {
         guard let low = title?.lowercased(), !low.isEmpty else { return false }
@@ -78,7 +84,7 @@ public enum CallDetector {
         if let browser = browserPrefixes.first(where: { bundleID.hasPrefix($0.prefix) }) {
             guard let matchTitle = windowTitles.first(where: { isMeetingWindowTitle($0) }) else { return nil }
             let cleanApp = (appName?.isEmpty == false ? appName! : browser.displayName)
-            return CallInfo(bundleID: bundleID, appName: cleanApp, pid: pid, windowTitle: matchTitle)
+            return CallInfo(bundleID: browser.parentBundleID, appName: cleanApp, pid: pid, windowTitle: matchTitle)
         }
         return nil
     }
@@ -133,21 +139,25 @@ public enum CallDetector {
     /// Extracts an active speaker display name from Zoom/Meet/Teams accessibility captions or speaking badges.
     public static func extractSpeakerHint(from texts: [String], ownName: String?) -> String? {
         let ownLow = ownName?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        for raw in texts {
+        let ownTokens = Set((ownLow ?? "").split(whereSeparator: { !$0.isLetter }).map(String.init))
+        // Walk reversed so the newest bottom caption or focused active badge beats stale earlier caption lines.
+        for raw in texts.reversed() {
             let line = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !line.isEmpty, line.count <= 160 else { continue }
             if let badgeRange = line.range(of: " is speaking", options: .caseInsensitive) {
-                if let valid = cleanCandidateName(String(line[..<badgeRange.lowerBound]), ownLow: ownLow) { return valid }
+                if let valid = cleanCandidateName(String(line[..<badgeRange.lowerBound]), ownLow: ownLow, ownTokens: ownTokens) {
+                    return valid
+                }
             }
             if line.lowercased().hasPrefix("speaking:") {
                 let tail = String(line.dropFirst("speaking:".count))
-                if let valid = cleanCandidateName(tail, ownLow: ownLow) { return valid }
+                if let valid = cleanCandidateName(tail, ownLow: ownLow, ownTokens: ownTokens) { return valid }
             }
             if let colon = line.firstIndex(of: ":") {
                 let prefix = String(line[..<colon])
                 let after = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
                 if !after.isEmpty, !prefix.contains("/"), !prefix.contains("http"),
-                   let valid = cleanCandidateName(prefix, ownLow: ownLow) {
+                   let valid = cleanCandidateName(prefix, ownLow: ownLow, ownTokens: ownTokens) {
                     return valid
                 }
             }
@@ -155,30 +165,47 @@ public enum CallDetector {
         return nil
     }
 
-    private static func cleanCandidateName(_ raw: String, ownLow: String?) -> String? {
+    private static func cleanCandidateName(_ raw: String, ownLow: String?, ownTokens: Set<String>) -> String? {
         let trimmed = raw.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "[]()")))
         let parts = trimmed.split(whereSeparator: { $0.isWhitespace }).map(String.init)
         guard (1...3).contains(parts.count), trimmed.count >= 2, trimmed.count <= 40 else { return nil }
         guard parts.allSatisfy({ $0.first?.isLetter == true && $0.first?.isUppercase == true }) else { return nil }
         let low = trimmed.lowercased()
         if let ownLow, !ownLow.isEmpty, low == ownLow { return nil }
+        if parts.count == 1, ownTokens.contains(low) { return nil }
         if parts.contains(where: { nonSpeakerUIWords.contains($0.lowercased()) }) { return nil }
         return trimmed
     }
 }
 
-/// Core Audio listener + lightweight 2s poll that alerts Mini Dictate when a desktop or browser call begins.
+/// Core Audio listener + background scanner that alerts Mini Dictate when a desktop or browser call starts or ends.
 public final class CallMonitor: @unchecked Sendable {
-    public var onCallPrompt: (@Sendable (CallInfo) -> Void)?
-    public var onCallEnded: (@Sendable () -> Void)?
+    public var onCallPrompt: (@Sendable (CallInfo) -> Void)? {
+        get { lock.withLock { _onCallPrompt } }
+        set { lock.withLock { _onCallPrompt = newValue } }
+    }
+    public var onCallEnded: (@Sendable () -> Void)? {
+        get { lock.withLock { _onCallEnded } }
+        set { lock.withLock { _onCallEnded = newValue } }
+    }
+    public var onCallOutputStateChanged: (@Sendable (Bool) -> Void)? {
+        get { lock.withLock { _onCallOutputStateChanged } }
+        set { lock.withLock { _onCallOutputStateChanged = newValue } }
+    }
 
     private let lock = NSLock()
-    private var timer: Timer?
+    private let scanQueue = DispatchQueue(label: "local.mini.dictate.callscan", qos: .utility)
+    private var _onCallPrompt: (@Sendable (CallInfo) -> Void)?
+    private var _onCallEnded: (@Sendable () -> Void)?
+    private var _onCallOutputStateChanged: (@Sendable (Bool) -> Void)?
+    private var timer: DispatchSourceTimer?
     private var debouncer = CallDetector.Debouncer(delay: 4.0)
-    private var lastDetected: CallInfo?
+    private var seenActiveCall = false
+    private var lastCallSeenAt: Date?
     private var processListener: AudioObjectPropertyListenerBlock?
 
     public init() {}
+    deinit { stop() }
 
     public func start() {
         stop()
@@ -188,10 +215,13 @@ public final class CallMonitor: @unchecked Sendable {
             mElement: kAudioObjectPropertyElementMain
         )
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            DispatchQueue.main.async { self?.poll() }
+            self?.scanQueue.async { self?.poll() }
         }
-        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, DispatchQueue.main, block)
-        let t = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in self?.poll() }
+        AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, scanQueue, block)
+        let t = DispatchSource.makeTimerSource(queue: scanQueue)
+        t.schedule(deadline: .now() + 1.0, repeating: 2.0)
+        t.setEventHandler { [weak self] in self?.poll() }
+        t.resume()
         lock.withLock {
             timer = t
             processListener = block
@@ -199,21 +229,22 @@ public final class CallMonitor: @unchecked Sendable {
     }
 
     public func stop() {
-        let (t, listener) = lock.withLock { () -> (Timer?, AudioObjectPropertyListenerBlock?) in
+        let (t, listener) = lock.withLock { () -> (DispatchSourceTimer?, AudioObjectPropertyListenerBlock?) in
             let oldT = timer; timer = nil
             let oldL = processListener; processListener = nil
             debouncer.reset()
-            lastDetected = nil
+            seenActiveCall = false
+            lastCallSeenAt = nil
             return (oldT, oldL)
         }
-        t?.invalidate()
+        t?.cancel()
         if let listener {
             var addr = AudioObjectPropertyAddress(
                 mSelector: kAudioHardwarePropertyProcessObjectList,
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain
             )
-            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, DispatchQueue.main, listener)
+            AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, scanQueue, listener)
         }
     }
 
@@ -233,7 +264,7 @@ public final class CallMonitor: @unchecked Sendable {
             guard let pid = pidProp(obj), pid != ownPID else { continue }
             let bid = bundleIDProp(obj) ?? NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
             if let bid, bid != "local.mini.dictate",
-               (CallDetector.nativeCallApps[bid] != nil || CallDetector.browserPrefixes.contains(where: { bid.hasPrefix($0.prefix) })) {
+               (CallDetector.nativeCallApps[bid] != nil || CallDetector.parentAppBundleID(forProcessBundle: bid) != nil) {
                 return true
             }
         }
@@ -242,11 +273,24 @@ public final class CallMonitor: @unchecked Sendable {
 
     private func poll() {
         let found = scanProcesses().first
+        let outRunning = isCallOutputRunning()
+        onCallOutputStateChanged?(outRunning)
+        let now = Date()
+
         let (prompt, ended): (CallInfo?, Bool) = lock.withLock {
-            let wasInCall = lastDetected != nil
-            lastDetected = found
-            let emit = debouncer.step(detected: found, at: Date())
-            return (emit, wasInCall && found == nil)
+            if found != nil {
+                seenActiveCall = true
+                lastCallSeenAt = now
+            }
+            let emitPrompt = debouncer.step(detected: found, at: now)
+            // Require >= 8s sustained absence of input AND output before declaring the call ended.
+            var didEnd = false
+            if found == nil, !outRunning, seenActiveCall, let last = lastCallSeenAt, now.timeIntervalSince(last) >= 8.0 {
+                seenActiveCall = false
+                lastCallSeenAt = nil
+                didEnd = true
+            }
+            return (emitPrompt, didEnd)
         }
         if let prompt { onCallPrompt?(prompt) }
         if ended { onCallEnded?() }
@@ -264,17 +308,16 @@ public final class CallMonitor: @unchecked Sendable {
             guard uint32Prop(obj, kAudioProcessPropertyIsRunningInput) == 1,
                   let pid = pidProp(obj) else { continue }
             let rawBundle = bundleIDProp(obj) ?? NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
-            // Helper processes (Chrome/WebKit) carry audio IO; look up parent app's windows when matching browser prefix.
             var inspectPID = pid
             var appName = NSRunningApplication(processIdentifier: pid)?.localizedName
-            if let rawBundle, let browser = CallDetector.browserPrefixes.first(where: { rawBundle.hasPrefix($0.prefix) }) {
-                if let parent = runningAppsByBID.first(where: { $0.key == browser.prefix })?.value {
+            if let rawBundle, let parentBID = CallDetector.parentAppBundleID(forProcessBundle: rawBundle) {
+                if let parent = runningAppsByBID[parentBID] {
                     inspectPID = parent.processIdentifier
-                    appName = parent.localizedName ?? browser.displayName
+                    appName = parent.localizedName ?? appName
                 }
             }
             let titles: [String] = {
-                guard let rawBundle, CallDetector.browserPrefixes.contains(where: { rawBundle.hasPrefix($0.prefix) }) else { return [] }
+                guard let rawBundle, CallDetector.parentAppBundleID(forProcessBundle: rawBundle) != nil else { return [] }
                 return FocusProbe.windowTitles(pid: inspectPID)
             }()
             if let info = CallDetector.classify(bundleID: rawBundle, appName: appName, pid: inspectPID,
