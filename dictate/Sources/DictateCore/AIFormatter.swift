@@ -21,18 +21,21 @@ public final class AIFormatter: @unchecked Sendable {
         }
         if style == .polish {
             return """
-            Clean up voice dictation into clear, natural, grammatical writing. \(toneHint)
-            Fix grammar, broken phrasing, punctuation, and misheard names using Hints/Guesses when spoken.
+            Clean up ONLY the voice dictation inside <dictation> into clear, natural, grammatical writing. \(toneHint)
+            Fix grammar, comma splices, broken phrasing, punctuation, obvious non-dictionary ASR garbles (such as "Subgeons" → "subagents"), context homophones (such as "proceed with the plane" → "proceed with the plan"), and misheard names using Spelling hints or Speech guesses only when spoken.
             Keep the exact meaning, numbers, names, and negations. Never answer questions, add facts, or insert unused hints.
             For self-corrections ("10, I mean 11"), keep only the correction ("11").
             Use "• " bullets only when 3+ separate tasks or items are listed; keep normal sentences as prose.
-            Output only the cleaned text.
+            Output ONLY the cleaned text and stop immediately after it. Never repeat <context>, App:, Before cursor:, Hints:, Spelling hints, Speech guesses:, Uncertain words:, or <dictation> tags.
 
-            Input: can this- Capable of working on Mac, paste in the bar where I type?
-            Output: Can this work on a Mac and paste into the typing bar?
+            <dictation>so this is- Working on the Mac, can it paste right where I type?</dictation>
+            Can this work on a Mac and paste right where I type?
 
-            Input: hey rahul we need 3 things, first kill the server, second test wisfer flow, third send at 10 I mean 11
-            Output: Hey Rahul, we need 3 things:
+            <dictation>All the Subgeons finished, we can proceed with the plane now.</dictation>
+            All the subagents finished. We can proceed with the plan now.
+
+            <dictation>hey rahul we need 3 things, first kill the server, second test wisfer flow, third send at 10 I mean 11</dictation>
+            Hey Rahul, we need 3 things:
             • Kill the server
             • Test Wispr Flow
             • Send at 11
@@ -65,10 +68,17 @@ public final class AIFormatter: @unchecked Sendable {
         var parts: [String] = []
         if let ctx = context {
             var line = "App: \(ctx.appName)"
-            if let title = ctx.windowTitle, !title.isEmpty { line += " — \(title)" }
+            if let title = ctx.windowTitle, !title.isEmpty {
+                let singleLineTitle = title.replacingOccurrences(of: "[\\r\\n]+", with: " ", options: .regularExpression)
+                line += " — \(singleLineTitle)"
+            }
             parts.append(line)
             if let before = ctx.beforeCursor, !before.isEmpty {
-                parts.append("Before cursor: \(before)")
+                let singleLineBefore = before.replacingOccurrences(of: "[\\r\\n]+", with: " ", options: .regularExpression)
+                let capped = String(singleLineBefore.suffix(100)).trimmingCharacters(in: .whitespaces)
+                if !capped.isEmpty {
+                    parts.append("Before cursor: \(capped)")
+                }
             }
         }
         let hints = Vocabulary.spellingHints(from: vocabulary).prefix(25)
@@ -86,19 +96,47 @@ public final class AIFormatter: @unchecked Sendable {
         if !guesses.isEmpty {
             parts.append("Speech guesses: \(guesses.joined(separator: " | "))")
         }
-        parts.append("Input: ")
+        parts.append("Rewrite ONLY the speech inside <dictation>:\n<dictation>\n")
         return parts.joined(separator: "\n")
     }
 
-    static func buildPrompt(text: String, style: FormatStyle, context: CursorContext?,
-                            vocabulary: [String], alternatives: [String]) -> (prefix: String, full: String) {
+    public static func buildPrompt(text: String, style: FormatStyle, context: CursorContext?,
+                                   vocabulary: [String], alternatives: [String]) -> (prefix: String, full: String) {
         if style == .polish {
             let prefix = buildPrefix(context: context, vocabulary: vocabulary, alternatives: alternatives)
-            return (prefix, prefix + text)
+            return (prefix, prefix + text + "\n</dictation>")
         }
         let names = Vocabulary.spellingHints(from: vocabulary).prefix(25).joined(separator: ", ")
         let prefix = "<names>\(names)</names>\n<transcript>"
         return (prefix, prefix + text + "</transcript>")
+    }
+
+    /// Remove echoed prompt metadata headers and stray `<dictation>` tags unless present at the start of `original`.
+    public static func stripPromptLeak(_ output: String, original: String) -> String {
+        let leakPrefixes = [
+            "app:", "before cursor:", "spelling hints", "speech guesses:",
+            "uncertain asr words:", "uncertain words:", "input:", "rewrite only",
+            "<dictation>", "</dictation>"
+        ]
+        var cleaned = output.replacingOccurrences(of: "\r\n", with: "\n")
+        cleaned = cleaned.replacingOccurrences(of: "</?dictation>", with: "", options: [.regularExpression, .caseInsensitive])
+        cleaned = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
+        let origLow = original.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        var lines = cleaned.components(separatedBy: "\n")
+        while let first = lines.first {
+            let trimmed = first.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                lines.removeFirst()
+                continue
+            }
+            let low = trimmed.lowercased()
+            if leakPrefixes.contains(where: { low.hasPrefix($0) && !origLow.hasPrefix($0) }) {
+                lines.removeFirst()
+                continue
+            }
+            break
+        }
+        return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     private let lock = NSLock()
@@ -245,7 +283,8 @@ public enum DictateFormatter {
         guard let ai = response.text else {
             return FormatResult(text: ruled, path: "rules (AI \(response.status))")
         }
-        let aiClean = polish(ai)
+        let stripped = AIFormatter.stripPromptLeak(ai, original: ruled)
+        let aiClean = polish(stripped)
         let ms = Int(Date().timeIntervalSince(t0) * 1000)
         if style == .polish {
             let guardRes = FactGuard.check(original: ruled, rewritten: aiClean, vocabulary: vocabulary)

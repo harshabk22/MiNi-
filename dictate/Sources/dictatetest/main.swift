@@ -203,6 +203,49 @@ expectTrue("FactGuard accepts spoken vs formatted currency numbers ($3,000 == th
            FactGuard.check(original: "the budget is three thousand dollars", rewritten: "The budget is $3,000.").ok)
 expectTrue("FactGuard rejects 'Output:' prefix",
            !FactGuard.check(original: "send the report today", rewritten: "Output: Send the report today.").ok)
+expectTrue("FactGuard rejects unstripped prompt leak",
+           !FactGuard.check(original: "send the report",
+                            rewritten: "App: Antigravity\nBefore cursor: hi\nSend the report.").ok)
+expectTrue("FactGuard preserves real sentence starting with 'Uncertain'",
+           FactGuard.check(original: "uncertain when it ships", rewritten: "Uncertain when it ships.").ok)
+expectTrue("FactGuard accepts fixing capitalized non-dictionary ASR garble to dictionary word",
+           FactGuard.check(original: "All the Subgeons need the plan.",
+                           rewritten: "All the subagents need the plan.").ok)
+expectTrue("FactGuard still rejects dropped short proper name (<5 chars) even if similar English word exists",
+           !FactGuard.check(original: "Tell Ali the plan.", rewritten: "Tell all the plan.").ok)
+expectTrue("FactGuard still rejects mismatched non-similar word edit",
+           !FactGuard.check(original: "Tell Xyzzyx the plan.", rewritten: "Tell bananas the plan.").ok)
+
+print("— prompt delimiting & leak stripping —")
+let longBeforeCursor = String(repeating: "x", count: 160)
+let builtPolishPrompt = AIFormatter.buildPrompt(
+    text: "hello world",
+    style: .polish,
+    context: CursorContext(appName: "Antigravity", windowTitle: "Chat", beforeCursor: longBeforeCursor),
+    vocabulary: ["Rahul"],
+    alternatives: []
+)
+let beforeCursorLine = builtPolishPrompt.prefix
+    .components(separatedBy: "\n")
+    .first { $0.hasPrefix("Before cursor: ") } ?? ""
+let beforeCursorPayload = String(beforeCursorLine.dropFirst("Before cursor: ".count))
+expectTrue("buildPrompt wraps speech inside <dictation> after capped Before cursor metadata",
+           !builtPolishPrompt.prefix.contains("Input: ")
+           && builtPolishPrompt.prefix.hasSuffix("Rewrite ONLY the speech inside <dictation>:\n<dictation>\n")
+           && builtPolishPrompt.full == builtPolishPrompt.prefix + "hello world\n</dictation>"
+           && !beforeCursorLine.isEmpty && beforeCursorPayload.count <= 100)
+expect("stripPromptLeak removes echoed metadata headers cleanly",
+       AIFormatter.stripPromptLeak("App: Antigravity — Chat\nBefore cursor: let's check\n\nHello.", original: "hello"),
+       "Hello.")
+expect("stripPromptLeak removes spelling hints, guesses, uncertain words, rewrite-only, and dictation tags",
+       AIFormatter.stripPromptLeak("Spelling hints (only if spoken): Rahul\nSpeech guesses: hi\nUncertain ASR words: x\nUncertain words: y\nInput: hello\nRewrite ONLY the speech inside <dictation>:\n<dictation>\nHello.\n</dictation>", original: "hello"),
+       "Hello.")
+expect("stripPromptLeak preserves literal dictated 'App: hello'",
+       AIFormatter.stripPromptLeak("App: hello", original: "app: hello"),
+       "App: hello")
+expect("stripPromptLeak preserves literal sentence 'Uncertain when it ships.'",
+       AIFormatter.stripPromptLeak("Uncertain when it ships.", original: "uncertain when it ships"),
+       "Uncertain when it ships.")
 
 print("— Fn key —")
 expectTrue("missing 🌐 setting = macOS default, not 'Do Nothing'", KeyPolicy.fnAction(from: nil) == -1
@@ -254,6 +297,23 @@ let emojiText = "Hi 🚀🚀🚀🚀🚀🚀🚀🚀🚀 end"
 let chunks = Paster.utf16Chunks(emojiText, maxUnits: 10)
 expectTrue("utf16 chunks keep surrogate pairs intact and reassemble",
            chunks.joined() == emojiText && chunks.allSatisfy { $0.utf16.count <= 10 })
+expectTrue("usesAsyncAX identifies Chromium/Electron/browser apps and excludes native AppKit apps",
+           Paster.usesAsyncAX(bundleID: "com.google.antigravity")
+           && Paster.usesAsyncAX(bundleID: "com.google.Chrome")
+           && Paster.usesAsyncAX(bundleID: "com.microsoft.VSCode")
+           && Paster.usesAsyncAX(bundleID: "com.tinyspeck.slackmacgap")
+           && Paster.usesAsyncAX(bundleID: "net.whatsapp.WhatsApp")
+           && !Paster.usesAsyncAX(bundleID: "com.apple.TextEdit")
+           && !Paster.usesAsyncAX(bundleID: "com.apple.Notes")
+           && !Paster.usesAsyncAX(bundleID: nil))
+expectTrue("shouldFallbackToTyping blocks async-AX apps and unreadable/non-editable/changed/long fields while allowing native TextEdit",
+           !Paster.shouldFallbackToTyping(bundleID: "com.google.antigravity", role: "AXTextArea", before: "hi", after: "hi", focusEditable: true, textCount: 85)
+           && !Paster.shouldFallbackToTyping(bundleID: "com.apple.TextEdit", role: "AXWebArea", before: "hi", after: "hi", focusEditable: true, textCount: 20)
+           && !Paster.shouldFallbackToTyping(bundleID: "com.apple.TextEdit", role: "AXTextField", before: "hi", after: "hi there", focusEditable: true, textCount: 20)
+           && !Paster.shouldFallbackToTyping(bundleID: "com.apple.TextEdit", role: "AXTextField", before: nil, after: nil, focusEditable: true, textCount: 20)
+           && !Paster.shouldFallbackToTyping(bundleID: "com.apple.TextEdit", role: "AXTextField", before: "hi", after: "hi", focusEditable: false, textCount: 20)
+           && !Paster.shouldFallbackToTyping(bundleID: "com.apple.TextEdit", role: "AXTextField", before: "hi", after: "hi", focusEditable: true, textCount: 301)
+           && Paster.shouldFallbackToTyping(bundleID: "com.apple.TextEdit", role: "AXTextField", before: "hi", after: "hi", focusEditable: true, textCount: 85))
 expectTrue("⌃⌘V matches paste-last shortcut only with Control+Command",
            KeyPolicy.isPasteLastShortcut(code: 9, flags: 0x140000)
            && !KeyPolicy.isPasteLastShortcut(code: 9, flags: 0x100000)
@@ -499,6 +559,10 @@ if args.contains("--ai") {
         print("   [polish: \(rp.path)] \(rp.text)")
         expectTrue("polish AI ran or safely fell back", rp.path.hasPrefix("AI") || rp.path.hasPrefix("rules"))
         expectTrue("polish kept core meaning", rp.text.lowercased().contains("mac") && rp.text.lowercased().contains("paste"))
+        expectTrue("polish output contains no leaked prompt headers or tags",
+                   !rp.text.lowercased().hasPrefix("app:")
+                   && !rp.text.lowercased().contains("before cursor:")
+                   && !rp.text.lowercased().contains("<dictation>"))
 
         let meetingSegs = [
             TimedSegment(start: 4, end: 10, text: "Let us freeze the API schema today so we can ship on Friday.", speaker: "You"),

@@ -303,7 +303,12 @@ public enum Faithfulness {
 /// Semantic safety check for Clear Rewrite (polish) mode: allows natural rewording while blocking changed numbers,
 /// dropped proper names, flipped negations, chatty LLM prefixes, or large length drift.
 public enum FactGuard {
-    static let chatPrefixes = ["here is", "here's the", "here's a", "sure,", "sure!", "certainly,", "output:", "i can't", "i cannot", "i'm sorry", "sorry, i can't"]
+    static let chatPrefixes = [
+        "here is", "here's the", "here's a", "sure,", "sure!", "certainly,",
+        "output:", "i can't", "i cannot", "i'm sorry", "sorry, i can't",
+        "app:", "before cursor:", "spelling hints", "speech guesses:",
+        "uncertain asr words:", "uncertain words:", "<dictation>", "</dictation>"
+    ]
     static let nonNameStarters: Set<String> = ["ok", "okay", "alright", "yeah", "yep", "nope", "um", "uh", "email", "emails", "wifi", "online", "apps", "app", "ui", "api"]
 
     private static func stripContractionSuffix(_ s: String) -> String {
@@ -344,6 +349,7 @@ public enum FactGuard {
             return (false, "negation changed")
         }
         let outWords = Set(Eval.words(rewritten))
+        let vocabLowerSet = Set(vocabulary.map { $0.lowercased() } + vocabulary.flatMap { Eval.words($0) })
         let vocabInOut = vocabulary.flatMap { Eval.words($0) }.filter { outWords.contains($0) }
         var requiredNames = Faithfulness.names(meant).filter { !NameFixer.englishWords.contains(stripContractionSuffix($0)) }
         requiredNames.formUnion(leadingProperNames(meant))
@@ -353,7 +359,16 @@ public enum FactGuard {
             let fixedByVocab = vocabInOut.contains {
                 NameFixer.similarity(name, $0) >= 0.5 || NameFixer.phoneticKey(name) == NameFixer.phoneticKey($0)
             }
-            if !fixedByVocab { return (false, "name dropped") }
+            // Permit repairing long (>=5 char) non-dictionary ASR garble (e.g. "Subgeons") into a similar dictionary word ("subagents").
+            let fixedByDictionary = !vocabLowerSet.contains(name)
+                && name.count >= 5
+                && !NameFixer.englishWords.contains(name)
+                && outWords.contains { w in
+                    (NameFixer.englishWords.contains(w)
+                     || (w.hasSuffix("s") && NameFixer.englishWords.contains(String(w.dropLast()))))
+                    && NameFixer.similarity(name, w) >= 0.55
+                }
+            if !fixedByVocab && !fixedByDictionary { return (false, "name dropped") }
         }
         let o = Faithfulness.wordCount(meant), r = Faithfulness.wordCount(rewritten)
         guard r >= max(1, Int(Double(o) * 0.5)) else { return (false, "too short") }

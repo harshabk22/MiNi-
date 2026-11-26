@@ -35,16 +35,21 @@ public enum FocusProbe {
     private static let axLock = NSLock()
     private static var manualAXPids: Set<pid_t> = []
 
-    /// Enable Electron/Chromium accessibility at most once per process instead of poking it on every dictation.
-    private static func prepareAppElement(_ pid: pid_t) -> AXUIElement {
+    /// Enable Electron/Chromium accessibility at most once per process and report whether this call just enabled it.
+    private static func prepareAppElementWithStatus(_ pid: pid_t) -> (element: AXUIElement, newlyEnabledManualAX: Bool) {
         let appElement = AXUIElementCreateApplication(pid)
-        guard pid > 0 else { return appElement }
+        guard pid > 0 else { return (appElement, false) }
         AXUIElementSetMessagingTimeout(appElement, 0.20)
         let needsEnable = axLock.withLock { manualAXPids.insert(pid).inserted }
         if needsEnable {
             AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
         }
-        return appElement
+        return (appElement, needsEnable)
+    }
+
+    /// Enable Electron/Chromium accessibility at most once per process instead of poking it on every dictation.
+    private static func prepareAppElement(_ pid: pid_t) -> AXUIElement {
+        prepareAppElementWithStatus(pid).element
     }
 
     /// True if an Accessibility element identifies as a password / secure field by role or subrole.
@@ -268,12 +273,17 @@ public enum FocusProbe {
     }
 
     /// Single-pass Accessibility snapshot at key-down: captures the editable typing element and non-sensitive context.
+    /// Invoked off the main thread (`Task.detached` in `MiniDictate`); waits 60 ms off the main thread when
+    /// `AXManualAccessibility` was just enabled for a PID so Chromium/Electron populates its focused element on press 1.
     public static func capturePressSnapshot(in app: NSRunningApplication?, maxChars: Int = 200) -> (element: AXUIElement?, context: CursorContext?) {
         guard AXIsProcessTrusted(), !Paster.isSecureInputActive else { return (nil, nil) }
         let target = app ?? NSWorkspace.shared.frontmostApplication
         guard let target, target.processIdentifier > 0 else { return (nil, nil) }
         let appName = target.localizedName ?? "App"
-        let appElement = prepareAppElement(target.processIdentifier)
+        let (appElement, newlyEnabledManualAX) = prepareAppElementWithStatus(target.processIdentifier)
+        if newlyEnabledManualAX && !Thread.isMainThread {
+            usleep(60_000)
+        }
 
         var capturedEl: AXUIElement?
         var role = "?"
