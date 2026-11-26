@@ -359,6 +359,29 @@ vpStore.save(profiles: [VoiceprintEntry(name: "Priya", vector: [1, 0, 0, 0])])
 expectTrue("VoiceprintStore persists and reloads named speaker vectors",
            vpStore.load().first?.name == "Priya")
 try? FileManager.default.removeItem(at: vpURL)
+print("— chunked meeting summarizer & markdown notes —")
+expect("formats MM:SS and H:MM:SS timestamps",
+       MeetingSummarizer.formatTimestamp(75) + "|" + MeetingSummarizer.formatTimestamp(3665),
+       "01:15|1:01:05")
+let renamedSegs = MeetingSummarizer.applySpeakerRenames([
+    TimedSegment(start: 2, end: 5, text: "Let us freeze the API.", speaker: "You"),
+    TimedSegment(start: 6, end: 11, text: "I will send the updated tests.", speaker: "Speaker 1"),
+], mapping: ["Speaker 1": "Priya"])
+expectTrue("applySpeakerRenames replaces remote label while keeping You",
+           renamedSegs[0].speaker == "You" && renamedSegs[1].speaker == "Priya")
+let sampleLines = (1...20).map { "[00:\(String(format: "%02d", $0))] Priya: Detailed review point number \($0) covering release readiness and rollout steps." }
+let chunked = MeetingSummarizer.chunkTranscriptLinesSync(sampleLines, maxTokens: 120)
+expectTrue("chunkTranscriptLinesSync splits long transcripts cleanly without dropping lines",
+           chunked.count > 1 && chunked.joined(separator: "\n").contains("point number 20"))
+let mdDoc = MeetingSummarizer.buildMarkdownDocument(
+    metadata: MeetingNoteMetadata(date: Date(timeIntervalSince1970: 1_764_115_200), durationSeconds: 185, appName: "Zoom", mode: .call, speakers: ["You", "Priya"]),
+    notes: MeetingNotesBody(tldr: "Agreed to freeze the schema.", pointsByPerson: ["You: Freeze schema", "Priya: Run backend tests"], decisions: ["Ship Friday"], actionItems: ["[Priya] → Update backend tests"]),
+    segments: renamedSegs
+)
+expectTrue("buildMarkdownDocument renders YAML frontmatter and required headings",
+           mdDoc.hasPrefix("---\n") && mdDoc.contains("app: Zoom") && mdDoc.contains("## TL;DR Summary")
+           && mdDoc.contains("## Points by Person") && mdDoc.contains("## Decisions") && mdDoc.contains("## Action Items")
+           && mdDoc.contains("- [ ] [Priya] → Update backend tests") && mdDoc.contains("[00:06] Priya: I will send the updated tests."))
 let args = CommandLine.arguments
 // --engine dictation: run the speech tests with Apple's DictationTranscriber (in memory only, nothing saved)
 if let i = args.firstIndex(of: "--engine"), i + 1 < args.count { UserDefaults.standard.register(defaults: ["engine": args[i + 1]]) }
@@ -427,6 +450,17 @@ if args.contains("--ai") {
         print("   [polish: \(rp.path)] \(rp.text)")
         expectTrue("polish AI ran or safely fell back", rp.path.hasPrefix("AI") || rp.path.hasPrefix("rules"))
         expectTrue("polish kept core meaning", rp.text.lowercased().contains("mac") && rp.text.lowercased().contains("paste"))
+
+        let meetingSegs = [
+            TimedSegment(start: 4, end: 10, text: "Let us freeze the API schema today so we can ship on Friday.", speaker: "You"),
+            TimedSegment(start: 11, end: 18, text: "Agreed, I will finish the backend tests by tomorrow morning.", speaker: "Priya"),
+        ]
+        let noteMD = await MeetingSummarizer.summarizeToMarkdown(
+            segments: meetingSegs,
+            metadata: MeetingNoteMetadata(date: Date(), durationSeconds: 95, appName: "Google Meet", mode: .call, speakers: ["You", "Priya"])
+        )
+        expectTrue("MeetingSummarizer produces structured Markdown sections",
+                   noteMD.contains("## TL;DR Summary") && noteMD.contains("## Action Items") && noteMD.contains("[00:11] Priya:"))
     }
 }
 
