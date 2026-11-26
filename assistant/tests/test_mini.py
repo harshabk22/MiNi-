@@ -21,6 +21,7 @@ mini.AUDIT_LOG = TMP / "commands.log"
 mini.SESSIONS = TMP / "sessions"
 mini.BACKUPS = TMP / "backups"
 mini.HISTORY_FILE = TMP / "input_history"
+mini.MEETINGS = TMP / "meetings"
 mini.warm_up = lambda core: None          # unit tests never call the real model
 DESK = Path.home() / "Desktop" / "mini-selftest-tmp"      # must be inside a write folder for the file tools
 REAL_INPUT = builtins.input
@@ -248,6 +249,36 @@ class Sessions(unittest.TestCase):
         rows = mini.list_sessions()
         self.assertEqual(rows[0][1]["title"], "build a dog generator")
         self.assertEqual(len(rows[0][1]["history"]), 2)
+
+
+class Meetings(unittest.TestCase):
+    def setUp(self):
+        shutil.rmtree(mini.MEETINGS, ignore_errors=True)
+        mini.MEETINGS.mkdir(parents=True, exist_ok=True)
+        (mini.MEETINGS / "2026-11-25-1000-zoom.md").write_text(
+            "---\ndate: 2026-11-25T10:00:00Z\nduration: 15m\napp: Zoom\nspeakers: [You, Priya]\nactions: 1\n---\n\n"
+            "# Meeting Notes — Zoom (15m)\n\n## TL;DR Summary\nAgreed to launch API v2 on Friday.\n\n"
+            "## Action Items\n- [ ] [Priya] → Finish load testing before release\n",
+            encoding="utf-8",
+        )
+        (mini.MEETINGS / "2026-11-24-1600-in-person.md").write_text(
+            "---\ndate: 2026-11-24T16:00:00Z\nduration: 10m\napp: In-Person\nspeakers: [You, Rahul]\nactions: 1\n---\n\n"
+            "# Meeting Notes — In-Person (10m)\n\n## TL;DR Summary\nReviewed budget targets for Q4.\n",
+            encoding="utf-8",
+        )
+
+    def test_search_meetings_by_topic_and_speaker(self):
+        r_topic = mini.search_meetings("API v2 release")
+        self.assertIn("2026-11-25-1000-zoom.md", r_topic)
+        self.assertIn("load testing", r_topic)
+        r_speaker = mini.search_meetings("budget", speaker="Rahul")
+        self.assertIn("2026-11-24-1600-in-person.md", r_speaker)
+        r_miss = mini.search_meetings("budget", speaker="Priya")
+        self.assertIn("No meeting notes", r_miss)
+
+    def test_search_meetings_empty_dir(self):
+        shutil.rmtree(mini.MEETINGS, ignore_errors=True)
+        self.assertIn("No meeting notes", mini.search_meetings("anything"))
 
 
 class Loop(unittest.TestCase):

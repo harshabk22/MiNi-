@@ -30,6 +30,7 @@ HERE = Path(__file__).resolve().parent
 DATA = HERE / "data"                    # your memories, sessions, logs (never shared)
 DATA.mkdir(exist_ok=True)
 DB = DATA / "memory.db"
+MEETINGS = Path.home() / "Documents" / "MiniMeetings"
 OLLAMA = "http://127.0.0.1:11434/api/generate"
 MODEL = "hf.co/openbmb/MiniCPM5-2B-GGUF:Q4_K_M"
 MAX_TOOL_STEPS = 6
@@ -67,6 +68,7 @@ apt, systemctl do NOT exist here):
   edit_file to change part of a file (old_text copied exactly from read_file); write_file for new files or full
   rewrites; open_file to show a file (e.g. an HTML page in the browser); move_file to move/rename; move_to_trash to
   delete (recoverable). Never use cat/echo/heredocs, mv or rm for these.
+- search_meetings: search your Markdown meeting notes in ~/Documents/MiniMeetings by topic or speaker; follow with read_file for full transcript.
 - run_command: other Mac tasks with simple commands: mkdir -p ~/Desktop/x, ls -la ~/Downloads, git status/pull/clone,
   curl -L -o ~/Downloads/f URL, brew/pip3/npm install, running a script. The user approves each action.
 - clipboard: read (asks the user) or write ("copy this").
@@ -102,6 +104,8 @@ TOOLS = [
         "parameters": {"type": "object", "properties": {"action": {"type": "string", "enum": ["read", "write"]}, "text": {"type": "string", "description": "For write"}}, "required": ["action"]}}},
     {"type": "function", "function": {"name": "remember", "description": "Save a lasting fact about the user or their work to long-term memory.",
         "parameters": {"type": "object", "properties": {"fact": {"type": "string", "description": "One short fact"}}, "required": ["fact"]}}},
+    {"type": "function", "function": {"name": "search_meetings", "description": "Search your local Markdown meeting notes by topic or speaker name.",
+        "parameters": {"type": "object", "properties": {"query": {"type": "string"}, "speaker": {"type": "string", "description": "Optional speaker filter"}}, "required": ["query"]}}},
 ]
 
 # Exactly the tool block from MiniCPM5's own chat template.
@@ -647,6 +651,52 @@ def web_search(query: str) -> str:
     if others:
         lines.append("\nOther result titles (NOT read, unverified — only mention if the user asks for more): " + "; ".join(others))
     return "\n".join(lines)[:3500]
+
+
+def search_meetings(query: str, speaker: str = "", limit: int = 5) -> str:
+    """Search Markdown meeting notes in ~/Documents/MiniMeetings by topic and optional speaker filter (pure Python)."""
+    root = MEETINGS
+    if not root.exists():
+        return f"No meeting notes folder yet ({_short(root)})."
+    files = sorted(root.glob("*.md"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not files:
+        return f"No meeting notes found in {_short(root)}."
+    spk_low = speaker.strip().lower()
+    pool, docs = [], []
+    for p in files[:200]:
+        try:
+            raw = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if spk_low and spk_low not in raw.lower():
+            continue
+        idx = len(docs)
+        docs.append((p, raw))
+        # Index frontmatter + summary headings closely alongside full body passages
+        for pass_txt in _passages(raw, size=450)[:30]:
+            pool.append((idx, pass_txt))
+        if not _passages(raw, size=450) and raw.strip():
+            pool.append((idx, raw.strip()[:450]))
+    if not docs:
+        who = f" for speaker '{speaker}'" if spk_low else ""
+        return f"No meeting notes matched '{query}'{who}."
+    best = _rank(pool, query, k=max(limit * 2, 6), per_source=2) if pool else [(0, docs[0][1][:400])]
+    used = []
+    for src, _ in best:
+        if src not in used:
+            used.append(src)
+        if len(used) >= limit:
+            break
+    if not used:
+        return f"No meeting notes matched '{query}'."
+    out = [f"Meeting notes matching: {query}"]
+    for src in used:
+        p, _ = docs[src]
+        out.append(f"\n• {_short(p)}")
+        for s, snippet in best:
+            if s == src:
+                out.append(f"  - {snippet}")
+    return "\n".join(out)[:3500]
 
 
 def read_webpage(url: str) -> str:
@@ -1335,6 +1385,8 @@ def call_tool(name: str, args: dict) -> str:
             res = save_memory(args.get("fact", ""), source="model")
             print(f"{DIM}  🧠 {res}{RESET}")
             return res
+        if name == "search_meetings":
+            return search_meetings(args.get("query", ""), args.get("speaker", ""))
     except Exception as e:  # a broken tool must never crash the chat
         return f"Tool error: {e}"
     return f"Unknown tool '{name}'. Available: " + ", ".join(t["function"]["name"] for t in TOOLS) + "."

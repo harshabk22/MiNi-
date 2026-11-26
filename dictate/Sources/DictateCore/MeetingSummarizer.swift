@@ -228,10 +228,16 @@ public enum MeetingSummarizer {
         if chunkSummaries.count == 1 {
             finalNotes = chunkSummaries[0]
         } else {
-            let combinedText = chunkSummaries.enumerated().map { idx, c in
-                "Part \(idx + 1): \(c.tldr)\nPoints: \(c.pointsByPerson.joined(separator: "; "))\nDecisions: \(c.decisions.joined(separator: "; "))\nActions: \(c.actionItems.joined(separator: "; "))"
-            }.joined(separator: "\n\n")
-            let mergePrompt = "Combine into cohesive final meeting notes:\n\n\(String(combinedText.prefix(12_000)))"
+            let maxMergeTok = max(1200, model.contextSize - 1400)
+            var keptParts: [String] = []
+            for (idx, c) in chunkSummaries.enumerated() {
+                let block = "Part \(idx + 1): \(c.tldr)\nPoints: \(c.pointsByPerson.joined(separator: "; "))\nDecisions: \(c.decisions.joined(separator: "; "))\nActions: \(c.actionItems.joined(separator: "; "))"
+                let candidate = (keptParts + [block]).joined(separator: "\n\n")
+                if await countTokens(candidate, model: model) <= maxMergeTok || keptParts.isEmpty {
+                    keptParts.append(block)
+                }
+            }
+            let mergePrompt = "Combine into cohesive final meeting notes:\n\n\(keptParts.joined(separator: "\n\n"))"
             finalNotes = await generateStructured(model: model, instructions: mergeInstructions, prompt: mergePrompt, schema: schema)
                 ?? MeetingNotesBody(
                     tldr: chunkSummaries.map(\.tldr).filter { !$0.isEmpty }.joined(separator: " "),
@@ -248,6 +254,33 @@ public enum MeetingSummarizer {
             finalNotes.tldr = fallbackNotes(from: segments, metadata: metadata).tldr
         }
         return buildMarkdownDocument(metadata: metadata, notes: finalNotes, segments: segments)
+    }
+
+    public static var archiveDirectory: URL {
+        FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Documents/MiniMeetings", isDirectory: true)
+    }
+
+    /// Writes finished meeting notes as `YYYY-MM-DD-HHmm-<slug>.md`, avoiding filename collisions.
+    public static func saveMarkdownNote(_ markdown: String, metadata: MeetingNoteMetadata,
+                                        to directory: URL? = nil) throws -> URL {
+        let dir = directory ?? archiveDirectory
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let df = DateFormatter()
+        df.locale = Locale(identifier: "en_US_POSIX")
+        df.dateFormat = "yyyy-MM-dd-HHmm"
+        let stamp = df.string(from: metadata.date)
+        let rawSlug = metadata.mode == .inPerson ? "in-person" : metadata.appName.lowercased()
+        let slug = rawSlug.replacingOccurrences(of: "[^a-z0-9]+", with: "-", options: .regularExpression)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+        let baseName = "\(stamp)-\(slug.isEmpty ? "meeting" : slug)"
+        var target = dir.appendingPathComponent("\(baseName).md")
+        var n = 2
+        while FileManager.default.fileExists(atPath: target.path) {
+            target = dir.appendingPathComponent("\(baseName)-\(n).md")
+            n += 1
+        }
+        try markdown.write(to: target, atomically: true, encoding: .utf8)
+        return target
     }
 
     public static func fallbackNotes(from segments: [TimedSegment], metadata: MeetingNoteMetadata) -> MeetingNotesBody {

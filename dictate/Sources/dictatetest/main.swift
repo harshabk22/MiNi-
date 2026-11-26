@@ -382,6 +382,15 @@ expectTrue("buildMarkdownDocument renders YAML frontmatter and required headings
            mdDoc.hasPrefix("---\n") && mdDoc.contains("app: Zoom") && mdDoc.contains("## TL;DR Summary")
            && mdDoc.contains("## Points by Person") && mdDoc.contains("## Decisions") && mdDoc.contains("## Action Items")
            && mdDoc.contains("- [ ] [Priya] → Update backend tests") && mdDoc.contains("[00:06] Priya: I will send the updated tests."))
+let tmpMeetings = FileManager.default.temporaryDirectory.appendingPathComponent("mini-dictate-meetings-test", isDirectory: true)
+try? FileManager.default.removeItem(at: tmpMeetings)
+let metaZoom = MeetingNoteMetadata(date: Date(timeIntervalSince1970: 1_764_115_200), durationSeconds: 185, appName: "Zoom", mode: .call, speakers: ["You", "Priya"])
+let note1 = try MeetingSummarizer.saveMarkdownNote(mdDoc, metadata: metaZoom, to: tmpMeetings)
+let note2 = try MeetingSummarizer.saveMarkdownNote(mdDoc, metadata: metaZoom, to: tmpMeetings)
+expectTrue("saveMarkdownNote writes unique slugged markdown files into target directory",
+           note1.pathExtension == "md" && note1.lastPathComponent.contains("-zoom")
+           && note2 != note1 && FileManager.default.fileExists(atPath: note2.path))
+try? FileManager.default.removeItem(at: tmpMeetings)
 let args = CommandLine.arguments
 // --engine dictation: run the speech tests with Apple's DictationTranscriber (in memory only, nothing saved)
 if let i = args.firstIndex(of: "--engine"), i + 1 < args.count { UserDefaults.standard.register(defaults: ["engine": args[i + 1]]) }

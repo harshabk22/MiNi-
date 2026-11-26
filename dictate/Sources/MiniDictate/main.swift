@@ -267,6 +267,7 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             add(menu, "Start Meeting Notes (Call)", #selector(startCallMeetingFromMenu))
             add(menu, "Start In-Person Room Notes", #selector(startInPersonMeetingFromMenu))
         }
+        add(menu, "Open Meetings Folder…", #selector(openMeetingsFolder))
         menu.addItem(.separator())
         let recent = NSMenuItem(title: "Recent", action: nil, keyEquivalent: "")
         let sub = NSMenu()
@@ -320,6 +321,10 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     @objc func startCallMeetingFromMenu() { startMeeting(mode: .call, call: callMonitor.currentActiveCall()) }
     @objc func startInPersonMeetingFromMenu() { startMeeting(mode: .inPerson, call: nil) }
     @objc func stopMeetingFromMenu() { stopMeeting() }
+    @objc func openMeetingsFolder() {
+        try? FileManager.default.createDirectory(at: MeetingSummarizer.archiveDirectory, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(MeetingSummarizer.archiveDirectory)
+    }
     func reloadVocab() {
         let rules = Vocabulary.loadRules()
         vocab = rules.words; replacements = rules.replacements; snippets = rules.snippets
@@ -876,8 +881,110 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     @MainActor
     func handleFinishedMeeting(files: MeetingSessionFiles, hints: [SpeakerHint]) {
         diag("meeting stopped duration=\(Int(files.durationSeconds))s hints=\(hints.count)")
-        status = "Ready"
-        hud.showNote("Meeting audio stopped (\(Int(files.durationSeconds))s)", seconds: 2.5)
-        if !keepMeetingAudio { try? FileManager.default.removeItem(at: files.folder) }
+        let vocabSnapshot = vocab
+        let keepAudio = keepMeetingAudio
+        let aiEnabled = useAI
+        hud.showMeetingWorking("Transcribing meeting…")
+        status = "Transcribing meeting…"
+        Task { [weak self] in
+            let locale = await MeetingTranscriber.resolveMeetingLocale()
+            let youRaw = (try? await MeetingTranscriber.transcribeFile(files.youURL, trackSpeaker: "You",
+                                                                       locale: locale, vocab: vocabSnapshot)) ?? []
+            let othersRaw: [TimedSegment] = if let oURL = files.othersURL {
+                (try? await MeetingTranscriber.transcribeFile(oURL, trackSpeaker: "",
+                                                              locale: locale, vocab: vocabSnapshot)) ?? []
+            } else { [] }
+            await MeetingTranscriber.releaseModels()
+
+            let profiles = VoiceprintStore().load()
+            let remoteAttributed: [TimedSegment]
+            let youClean: [TimedSegment]
+            let remoteSamples: [Float]
+
+            if files.mode == .call, let oURL = files.othersURL {
+                let youSamples = SpeakerClusterer.loadMono16k(files.youURL)
+                let oSamples = SpeakerClusterer.loadMono16k(oURL)
+                remoteSamples = oSamples
+                youClean = SpeakerClusterer.suppressEchoBleed(youSegments: youRaw, otherSegments: othersRaw,
+                                                                youSamples: youSamples, otherSamples: oSamples)
+                remoteAttributed = SpeakerClusterer.attributeRemoteTurns(segments: othersRaw, samples: oSamples,
+                                                                         hints: hints, savedProfiles: profiles)
+            } else {
+                let youSamples = SpeakerClusterer.loadMono16k(files.youURL)
+                remoteSamples = youSamples
+                youClean = []
+                remoteAttributed = SpeakerClusterer.attributeRemoteTurns(segments: youRaw, samples: youSamples,
+                                                                         hints: hints, savedProfiles: profiles)
+            }
+
+            let merged = SpeakerClusterer.mergeTimeline(you: youClean, remote: remoteAttributed)
+            var builtVectors: [String: [Float]] = [:]
+            for lbl in Set(remoteAttributed.map(\.speaker)) where !lbl.isEmpty {
+                let turns = remoteAttributed.filter { $0.speaker == lbl }
+                if let longest = turns.max(by: { ($0.end - $0.start) < ($1.end - $1.start) }) {
+                    let vec = SpeakerClusterer.extractVector(samples: remoteSamples, startSec: longest.start, endSec: longest.end)
+                    if !vec.isEmpty { builtVectors[lbl] = vec }
+                }
+            }
+            let centroids = builtVectors
+
+            let genericLabels = Array(Set(remoteAttributed.map(\.speaker)))
+                .filter { $0.hasPrefix("Speaker ") }
+                .sorted()
+            let renameCandidates: [String] = !genericLabels.isEmpty && !merged.isEmpty ? genericLabels : []
+
+            let finishPipeline: @MainActor ([String: String], Bool) -> Void = { [weak self] renameMap, saveSamples in
+                Task { [weak self] in
+                    if saveSamples {
+                        let vp = VoiceprintStore()
+                        for (oldLbl, newName) in renameMap where !newName.isEmpty {
+                            if let vec = centroids[oldLbl] { vp.upsert(name: newName, vector: vec) }
+                        }
+                    }
+                    let finalSegs = MeetingSummarizer.applySpeakerRenames(merged, mapping: renameMap)
+                    let speakerSet = Array(NSOrderedSet(array: finalSegs.map(\.speaker).filter { !$0.isEmpty })) as? [String] ?? []
+                    let meta = MeetingNoteMetadata(date: files.startedAt, durationSeconds: files.durationSeconds,
+                                                   appName: files.appName, mode: files.mode, speakers: speakerSet)
+                    await MainActor.run {
+                        self?.hud.showMeetingWorking("Summarizing meeting…")
+                        self?.status = "Summarizing meeting…"
+                    }
+                    let md = await MeetingSummarizer.summarizeToMarkdown(segments: finalSegs, metadata: meta, useAI: aiEnabled)
+                    let savedURL = try? MeetingSummarizer.saveMarkdownNote(md, metadata: meta)
+                    if !keepAudio, savedURL != nil {
+                        try? FileManager.default.removeItem(at: files.folder)
+                    }
+                    await MainActor.run {
+                        guard let self else { return }
+                        self.renameWindow = nil
+                        self.status = "Ready"
+                        if let savedURL {
+                            diag("meeting notes saved path=\(savedURL.lastPathComponent) turns=\(finalSegs.count) speakers=\(speakerSet.count)")
+                            self.hud.showSetup(
+                                "Meeting notes saved",
+                                body: "\(savedURL.lastPathComponent)\n\(speakerSet.joined(separator: ", "))",
+                                button: "Open Note",
+                                action: { NSWorkspace.shared.open(savedURL); self.hud.hide() },
+                                second: ("Folder", { NSWorkspace.shared.open(MeetingSummarizer.archiveDirectory); self.hud.hide() })
+                            )
+                        } else {
+                            self.hud.showNote("Could not save meeting notes", seconds: 3)
+                        }
+                    }
+                }
+            }
+
+            await MainActor.run {
+                guard let self else { return }
+                if !renameCandidates.isEmpty {
+                    let win = RenameSpeakersWindow(speakers: renameCandidates, onComplete: finishPipeline)
+                    self.renameWindow = win
+                    self.hud.hide()
+                    win.show()
+                } else {
+                    finishPipeline([:], false)
+                }
+            }
+        }
     }
 }
