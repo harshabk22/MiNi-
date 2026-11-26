@@ -871,6 +871,32 @@ expectTrue("verifyMergePreservation normalizes topic-prefixed owners, deduplicat
            && verifiedTopicAction.actionItems.contains(where: { $0.hasPrefix("[Rahul] → ") && $0.contains("45 seconds") })
            && !verifiedTopicAction.actionItems.contains(where: { $0.lowercased().contains("lunch") }),
            "actions=\(verifiedTopicAction.actionItems)")
+expect("NameFixer preserves digits inside multi-word gaps and leading uppercase on compound vocab",
+       NameFixer.apply("Billing docs start after update billing 2026 docs.", names: ["billing docs"]).text,
+       "Billing docs start after update billing 2026 docs.")
+expectTrue("FactGuard accepts dotted a.m./p.m. time self-repairs",
+           FactGuard.check(original: "let's meet ten a.m., no, actually eleven a.m.", rewritten: "Let's meet at 11:00 AM.").ok)
+let rescuedEmptyTldr = MeetingSummarizer.verifyNotes(
+    MeetingNotesBody(tldr: "   ", pointsByPerson: ["Priya: Completed preflight check."], decisions: [], actionItems: ["[Priya] → "]),
+    sourceText: "[00:01] Priya: I will run preflight check."
+)
+expectTrue("verifyNotes rescues whitespace tldr and strips empty-task owner bullets",
+           rescuedEmptyTldr.tldr == "Priya: Completed preflight check." && rescuedEmptyTldr.actionItems.isEmpty)
+let recoveredPreflight = MeetingSummarizer.verifyMergePreservation(
+    chunks: [],
+    merged: MeetingNotesBody(tldr: "Preflight", pointsByPerson: [], decisions: [], actionItems: ["[Priya] → "]),
+    sourceText: "[00:01] Priya: I will run preflight check.",
+    allowedSpeakers: ["Priya"]
+)
+expectTrue("recoverSpeakerCommitments uses word-boundary matching so preflight isn't blocked by flight",
+           recoveredPreflight.actionItems.contains("[Priya] → Run preflight check"))
+let countSyncMD = MeetingSummarizer.buildMarkdownDocument(
+    metadata: MeetingNoteMetadata(date: Date(), durationSeconds: 60, appName: "Zoom", mode: .call, speakers: ["Priya"]),
+    notes: MeetingNotesBody(tldr: "Sync", pointsByPerson: [], decisions: [], actionItems: ["- [Priya] → Ship", "[Priya] → Ship", "[Priya] → "]),
+    segments: []
+)
+expectTrue("YAML actions count matches rendered unique non-empty bullets",
+           countSyncMD.contains("actions: 1\n") && countSyncMD.components(separatedBy: "\n- [ ] ").count == 2)
 let args = CommandLine.arguments
 // --engine dictation: run the speech tests with Apple's DictationTranscriber (in memory only, nothing saved)
 if let i = args.firstIndex(of: "--engine"), i + 1 < args.count { UserDefaults.standard.register(defaults: ["engine": args[i + 1]]) }

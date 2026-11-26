@@ -53,6 +53,16 @@ public enum MeetingSummarizer {
         "as", "from", "into", "now", "all", "our", "they", "their", "so", "if"
     ]
     private static let speakerLineRegex = try! NSRegularExpression(pattern: "(?m)^\\[\\d{1,2}:\\d{2}(?::\\d{2})?\\]\\s+([^:\\n]{1,40}):")
+    private static let speakerTurnLineRegex = try! NSRegularExpression(pattern: "^\\[\\d{1,2}:\\d{2}(?::\\d{2})?\\]\\s+([^:\\n]{1,40}):\\s*(.+)$")
+    private static let prefixTimestampRegex = try! NSRegularExpression(pattern: "^\\[\\d{1,2}:\\d{2}(?::\\d{2})?\\]\\s+[^:\\n]{1,40}:\\s*")
+    private static let leadingBulletRegex = try! NSRegularExpression(pattern: "^[-*•]\\s*")
+    private static let checklistPrefixRegex = try! NSRegularExpression(pattern: "^\\[[ xX]?\\]\\s*")
+    private static let casualActionRegex = try! NSRegularExpression(
+        pattern: "(?i)\\b(?:lunch|dinner|breakfast|coffee|flight|airpods|weather|be right back|talk soon|hop off|hang on)\\b"
+    )
+    private static let workActionRegex = try! NSRegularExpression(
+        pattern: "(?i)\\b(?:fix|raise|increase|update|deploy|send|review|check|ship|add|remove|write|investigate|configure|scale|test|handle|build|create|set|reduce|lower|optimize|monitor|restart|rollback|document|schedule)\\b"
+    )
     private static let ownerBracketRegex = try! NSRegularExpression(pattern: "^\\[([^\\]]+)\\]\\s*(?:→|->|:)?\\s*(.*)$")
     private static let ownerPrefixRegex = try! NSRegularExpression(pattern: "^([A-Za-z][A-Za-z0-9 .'-]{0,30})\\s*(?:→|->|:)\\s+(.+)$")
     private static let aggregateCountRegex = try! NSRegularExpression(
@@ -86,6 +96,7 @@ public enum MeetingSummarizer {
             }
             let sleepTask = Task {
                 try? await Task.sleep(nanoseconds: UInt64(max(0, seconds) * 1_000_000_000))
+                guard !Task.isCancelled else { return }
                 work.cancel()
                 gate.resolve(onTimeout)
             }
@@ -167,9 +178,10 @@ public enum MeetingSummarizer {
         if await countTokens(line, model: model) <= maxTokens { return line }
         var prefix = ""
         var body = line
-        if let r = line.range(of: "^\\[\\d{1,2}:\\d{2}(?::\\d{2})?\\]\\s+[^:\\n]{1,40}:\\s*", options: .regularExpression) {
-            prefix = String(line[r])
-            body = String(line[r.upperBound...])
+        let ns = line as NSString
+        if let m = prefixTimestampRegex.firstMatch(in: line, range: NSRange(location: 0, length: ns.length)) {
+            prefix = ns.substring(with: m.range)
+            body = ns.substring(from: m.range.location + m.range.length)
         }
         let words = body.split(whereSeparator: { $0.isWhitespace }).map(String.init)
         guard !words.isEmpty else { return "" }
@@ -401,16 +413,18 @@ public enum MeetingSummarizer {
     }
 
     private static func normalizeActionOwners(_ items: [String], allowedSpeakers: [String]) -> [String] {
-        items.map { raw in
+        items.compactMap { raw in
             let cleaned = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !cleaned.isEmpty else { return nil }
             if let arrowRange = cleaned.range(of: "→") ?? cleaned.range(of: "->") {
                 let left = String(cleaned[..<arrowRange.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
                 let task = String(cleaned[arrowRange.upperBound...]).trimmingCharacters(in: .whitespacesAndNewlines)
                 let leftNS = left as NSString
                 if let m = ownerBracketRegex.firstMatch(in: left, range: NSRange(location: 0, length: leftNS.length)) {
+                    guard !task.isEmpty else { return nil }
                     let inside = leftNS.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
                     let resolved = resolveSpeaker(inside, allowed: allowedSpeakers) ?? "Unassigned"
-                    return task.isEmpty ? "[\(resolved)]" : "[\(resolved)] → \(task)"
+                    return "[\(resolved)] → \(task)"
                 }
                 if let colon = left.range(of: ":") {
                     let topicPrefix = String(left[..<colon.lowerBound]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -418,28 +432,29 @@ public enum MeetingSummarizer {
                     if resolveSpeaker(topicPrefix, allowed: allowedSpeakers) == nil,
                        let resolved = resolveSpeaker(candOwner, allowed: allowedSpeakers) {
                         let combinedTask = topicPrefix.isEmpty ? task : (task.isEmpty ? topicPrefix : "\(topicPrefix): \(task)")
-                        return combinedTask.isEmpty ? "[\(resolved)]" : "[\(resolved)] → \(combinedTask)"
+                        return combinedTask.isEmpty ? nil : "[\(resolved)] → \(combinedTask)"
                     }
                 }
                 if let resolved = resolveSpeaker(left, allowed: allowedSpeakers) {
-                    return task.isEmpty ? "[\(resolved)]" : "[\(resolved)] → \(task)"
+                    return task.isEmpty ? nil : "[\(resolved)] → \(task)"
                 }
             }
             let ns = cleaned as NSString
             if let m = ownerBracketRegex.firstMatch(in: cleaned, range: NSRange(location: 0, length: ns.length)) {
                 let owner = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
                 let task = ns.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !task.isEmpty else { return nil }
                 let resolved = resolveSpeaker(owner, allowed: allowedSpeakers) ?? "Unassigned"
-                return task.isEmpty ? "[\(resolved)]" : "[\(resolved)] → \(task)"
+                return "[\(resolved)] → \(task)"
             }
             if let m = ownerPrefixRegex.firstMatch(in: cleaned, range: NSRange(location: 0, length: ns.length)) {
                 let owner = ns.substring(with: m.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
                 let task = ns.substring(with: m.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
                 if let resolved = resolveSpeaker(owner, allowed: allowedSpeakers) {
-                    return "[\(resolved)] → \(task)"
+                    return task.isEmpty ? nil : "[\(resolved)] → \(task)"
                 }
             }
-            return cleaned
+            return actionOwnerAndBody(cleaned).body.isEmpty ? nil : cleaned
         }
     }
 
@@ -461,22 +476,27 @@ public enum MeetingSummarizer {
         return tldrNums.isSubset(of: sourceNums)
     }
 
+    private static func mergedSpeakerList(_ primary: [String], _ secondary: [String]) -> [String] {
+        var out: [String] = []
+        var seen = Set<String>()
+        for s in primary + secondary {
+            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !t.isEmpty, seen.insert(t.lowercased()).inserted else { continue }
+            out.append(t)
+        }
+        return out
+    }
+
     public static func verifyNotes(_ notes: MeetingNotesBody, sourceText: String, allowedSpeakers: [String] = []) -> MeetingNotesBody {
         let sourceNums = Set(Eval.canonicalNumbers(sourceText))
-        let transcriptSpeakers = extractSpeakersFromTranscript(sourceText)
-        var allSpeakers: [String] = []
-        var seenSpk = Set<String>()
-        for s in allowedSpeakers + transcriptSpeakers {
-            let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !t.isEmpty, seenSpk.insert(t.lowercased()).inserted else { continue }
-            allSpeakers.append(t)
-        }
+        let allSpeakers = mergedSpeakerList(allowedSpeakers, extractSpeakersFromTranscript(sourceText))
         var copy = notes
         copy.pointsByPerson = dedupe(filterHallucinatedItems(copy.pointsByPerson, sourceNums: sourceNums))
         copy.decisions = dedupe(filterHallucinatedItems(copy.decisions, sourceNums: sourceNums))
         let groundedActions = filterHallucinatedItems(copy.actionItems, sourceNums: sourceNums)
-        copy.actionItems = dedupe(allSpeakers.isEmpty ? groundedActions : normalizeActionOwners(groundedActions, allowedSpeakers: allSpeakers))
-        if !isGroundedTldr(copy.tldr, sourceNums: sourceNums) {
+        let normalized = allSpeakers.isEmpty ? groundedActions : normalizeActionOwners(groundedActions, allowedSpeakers: allSpeakers)
+        copy.actionItems = dedupe(normalized).filter { !actionOwnerAndBody($0).body.isEmpty }
+        if copy.tldr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !isGroundedTldr(copy.tldr, sourceNums: sourceNums) {
             copy.tldr = copy.pointsByPerson.first ?? copy.decisions.first ?? ""
         }
         return copy
@@ -546,13 +566,11 @@ public enum MeetingSummarizer {
     )
 
     private static func isSubstantiveActionClause(_ clause: String) -> Bool {
-        let low = clause.lowercased()
-        let casual = ["lunch", "dinner", "breakfast", "coffee", "flight", "airpods", "weather", "be right back", "talk soon", "hop off", "hang on"]
-        if casual.contains(where: { low.contains($0) }) { return false }
-        let workVerbs = ["fix", "raise", "increase", "update", "deploy", "send", "review", "check", "ship", "add",
-                         "remove", "write", "investigate", "configure", "scale", "test", "handle", "build", "create",
-                         "set", "reduce", "lower", "optimize", "monitor", "restart", "rollback", "document", "schedule"]
-        return clause.contains("/") || clause.contains(where: \.isNumber) || workVerbs.contains(where: { low.contains($0) })
+        let ns = clause as NSString
+        let range = NSRange(location: 0, length: ns.length)
+        if casualActionRegex.firstMatch(in: clause, range: range) != nil { return false }
+        return clause.contains("/") || clause.contains(where: \.isNumber)
+            || workActionRegex.firstMatch(in: clause, range: range) != nil
     }
 
     private static func actionOwnerAndBody(_ item: String) -> (owner: String, body: String) {
@@ -568,11 +586,10 @@ public enum MeetingSummarizer {
                                                   allowedSpeakers: [String]) -> MeetingNotesBody {
         guard !allowedSpeakers.isEmpty else { return notes }
         var copy = notes
-        let lineRx = try! NSRegularExpression(pattern: "^\\[\\d{1,2}:\\d{2}(?::\\d{2})?\\]\\s+([^:\\n]{1,40}):\\s*(.+)$")
         for rawLine in sourceText.components(separatedBy: "\n") {
             let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             let nsLine = trimmed as NSString
-            guard let lm = lineRx.firstMatch(in: trimmed, range: NSRange(location: 0, length: nsLine.length)) else { continue }
+            guard let lm = speakerTurnLineRegex.firstMatch(in: trimmed, range: NSRange(location: 0, length: nsLine.length)) else { continue }
             let rawSpeaker = nsLine.substring(with: lm.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
             guard let owner = resolveSpeaker(rawSpeaker, allowed: allowedSpeakers) else { continue }
             let text = nsLine.substring(with: lm.range(at: 2))
@@ -601,6 +618,7 @@ public enum MeetingSummarizer {
         var kept: [String] = []
         for raw in dedupe(items) {
             let cur = actionOwnerAndBody(raw)
+            guard !cur.body.isEmpty else { continue }
             if !cur.owner.isEmpty,
                let matchIdx = kept.firstIndex(where: { existing in
                    let ex = actionOwnerAndBody(existing)
@@ -620,10 +638,10 @@ public enum MeetingSummarizer {
     }
 
     public static func verifyMergePreservation(chunks: [MeetingNotesBody], merged: MeetingNotesBody,
-                                               sourceText: String) -> MeetingNotesBody {
-        var result = verifyNotes(merged, sourceText: sourceText)
+                                               sourceText: String, allowedSpeakers: [String] = []) -> MeetingNotesBody {
+        let allSpeakers = mergedSpeakerList(allowedSpeakers, extractSpeakersFromTranscript(sourceText))
+        var result = verifyNotes(merged, sourceText: sourceText, allowedSpeakers: allSpeakers)
         let sourceNums = Set(Eval.canonicalNumbers(sourceText))
-        let transcriptSpeakers = extractSpeakersFromTranscript(sourceText)
         result.decisions = pruneSupersededDecisions(result.decisions, sourceText: sourceText)
 
         for (cIdx, chunk) in chunks.enumerated() {
@@ -641,7 +659,7 @@ public enum MeetingSummarizer {
             }
 
             let groundedActions = filterHallucinatedItems(chunk.actionItems, sourceNums: sourceNums)
-            let normalizedActions = transcriptSpeakers.isEmpty ? groundedActions : normalizeActionOwners(groundedActions, allowedSpeakers: transcriptSpeakers)
+            let normalizedActions = allSpeakers.isEmpty ? groundedActions : normalizeActionOwners(groundedActions, allowedSpeakers: allSpeakers)
             for a in normalizedActions {
                 let trimmed = a.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard !trimmed.isEmpty else { continue }
@@ -660,7 +678,7 @@ public enum MeetingSummarizer {
                 }
             }
         }
-        result = recoverSpeakerCommitments(from: sourceText, into: result, allowedSpeakers: transcriptSpeakers)
+        result = recoverSpeakerCommitments(from: sourceText, into: result, allowedSpeakers: allSpeakers)
         return capFinal(result)
     }
 
@@ -793,8 +811,10 @@ public enum MeetingSummarizer {
         var seen = Set<String>()
         var out: [String] = []
         for raw in items {
-            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                .replacingOccurrences(of: "^[-*•]\\s*", with: "", options: .regularExpression)
+            let trimmedBase = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let ns = trimmedBase as NSString
+            let trimmed = leadingBulletRegex.stringByReplacingMatches(in: trimmedBase, range: NSRange(location: 0, length: ns.length), withTemplate: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty, seen.insert(trimmed.lowercased()).inserted else { continue }
             out.append(trimmed)
         }
@@ -885,7 +905,7 @@ public enum MeetingSummarizer {
         }
 
         let verified = verifyNotes(merged, sourceText: rawArchiveText, allowedSpeakers: metadata.speakers)
-        var finalNotes = verifyMergePreservation(chunks: chunkSummaries, merged: verified, sourceText: rawArchiveText)
+        var finalNotes = verifyMergePreservation(chunks: chunkSummaries, merged: verified, sourceText: rawArchiveText, allowedSpeakers: metadata.speakers)
         if finalNotes.tldr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             finalNotes.tldr = fallbackNotes(from: segments, metadata: metadata).tldr
         }
@@ -939,6 +959,14 @@ public enum MeetingSummarizer {
         let durMin = max(1, Int((metadata.durationSeconds / 60.0).rounded()))
         let safeApp = yamlQuoted(metadata.appName)
         let speakerList = metadata.speakers.map { yamlQuoted($0) }.joined(separator: ", ")
+        let uniquePoints = dedupe(notes.pointsByPerson)
+        let uniqueDecisions = dedupe(notes.decisions)
+        let uniqueActions = dedupe(notes.actionItems).compactMap { rawAct -> String? in
+            let ns = rawAct as NSString
+            let clean = checklistPrefixRegex.stringByReplacingMatches(in: rawAct, range: NSRange(location: 0, length: ns.length), withTemplate: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            return actionOwnerAndBody(clean).body.isEmpty ? nil : clean
+        }
 
         var out: [String] = []
         out.append("---")
@@ -947,7 +975,7 @@ public enum MeetingSummarizer {
         out.append("app: \(safeApp)")
         out.append("mode: \(metadata.mode.rawValue)")
         out.append("speakers: [\(speakerList)]")
-        out.append("actions: \(notes.actionItems.count)")
+        out.append("actions: \(uniqueActions.count)")
         out.append("---")
         out.append("")
         out.append("# Meeting Notes — \(metadata.appName) (\(durMin)m)")
@@ -956,25 +984,24 @@ public enum MeetingSummarizer {
         out.append(notes.tldr.trimmingCharacters(in: .whitespacesAndNewlines))
         out.append("")
         out.append("## Points by Person")
-        if notes.pointsByPerson.isEmpty {
+        if uniquePoints.isEmpty {
             out.append("- None recorded.")
         } else {
-            for pt in dedupe(notes.pointsByPerson) { out.append("- \(pt)") }
+            for pt in uniquePoints { out.append("- \(pt)") }
         }
         out.append("")
         out.append("## Decisions")
-        if notes.decisions.isEmpty {
+        if uniqueDecisions.isEmpty {
             out.append("- None explicitly recorded.")
         } else {
-            for d in dedupe(notes.decisions) { out.append("- \(d)") }
+            for d in uniqueDecisions { out.append("- \(d)") }
         }
         out.append("")
         out.append("## Action Items")
-        if notes.actionItems.isEmpty {
+        if uniqueActions.isEmpty {
             out.append("- None recorded.")
         } else {
-            for rawAct in dedupe(notes.actionItems) {
-                let clean = rawAct.replacingOccurrences(of: "^\\[[ xX]?\\]\\s*", with: "", options: .regularExpression)
+            for clean in uniqueActions {
                 out.append("- [ ] \(clean)")
             }
         }

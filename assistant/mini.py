@@ -837,11 +837,12 @@ def search_meetings(query: str, speaker: str = "", limit: int = 5, mode: str = "
         return f"No meeting notes folder yet ({_short(root)})."
     if STATE.get("web_used") and not _confirm_y("📖 Search local meeting notes (web content was read this turn):", _short(root)):
         return DECLINED_MSG
+    root_resolved = root.resolve()
     candidates = []
     for p in root.glob("*.md"):
         try:
             resolved = p.resolve(strict=True)
-            if not resolved.is_file() or _is_secret(resolved):
+            if root_resolved not in resolved.parents or not resolved.is_file() or _is_secret(resolved):
                 continue
             candidates.append((resolved.stat().st_mtime, p, resolved))
         except OSError:

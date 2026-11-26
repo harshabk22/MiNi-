@@ -107,14 +107,14 @@ public enum NameFixer {
                              compact: String(w.lowercased().filter { $0.isLetter }), lower: w.lowercased())
         }
 
-        // Precompute sentence breaks (`.?!;\n`) between adjacent tokens so windows never cross sentence boundaries.
+        // Precompute separators/sentence breaks between adjacent tokens so windows never swallow digits or punctuation.
         var sentenceBreakBefore = [Bool](repeating: false, count: tokens.count)
         for idx in 1..<tokens.count {
             let prevEnd = tokens[idx - 1].range.location + tokens[idx - 1].range.length
             let curStart = tokens[idx].range.location
             if curStart > prevEnd {
                 let gap = ns.substring(with: NSRange(location: prevEnd, length: curStart - prevEnd))
-                sentenceBreakBefore[idx] = gap.contains { ".?!;\n".contains($0) }
+                sentenceBreakBefore[idx] = gap.contains { ".?!;\n,:()[]\"/\\".contains($0) || $0.isNumber }
             }
         }
 
@@ -202,7 +202,11 @@ public enum NameFixer {
                     let fullRange = NSRange(location: startLoc, length: endLoc - startLoc)
                     let rawSpan = ns.substring(with: fullRange)
                     for idx in i...j { claimed.insert(idx) }
-                    if rawSpan != entry {
+                    let preservesLeadingUpper = match.exact
+                        && isCompoundEntry
+                        && entry.first?.isLowercase == true
+                        && rawSpan.first?.isUppercase == true
+                    if rawSpan != entry && !preservesLeadingUpper {
                         edits.append((fullRange, entry, match.exact ? nil : "\(rawSpan)→\(entry)"))
                     }
                     i = j + 1

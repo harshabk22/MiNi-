@@ -286,6 +286,9 @@ public extension FormatResult {
 
 /// The whole formatting pipeline: rules first, AI only when needed, and the AI is never trusted blindly.
 public enum DictateFormatter {
+    private static let splitSentRegex = try! NSRegularExpression(pattern: "(?<=[.?!])\\s+|\\n+")
+    private static let leadingWordRegex = try! NSRegularExpression(pattern: "^([A-Za-z][A-Za-z']*)")
+
     /// Standard, tidy layout for model output: "•" bullets, no stray spaces, an intro line instead of a lone "1.".
     public static func polish(_ text: String) -> String {
         var lines = text.components(separatedBy: "\n").map { line -> String in
@@ -348,11 +351,10 @@ public enum DictateFormatter {
 
         func splitSentences(_ para: String) -> [String] {
             guard wordCount(para) > limit else { return [para] }
-            let sentRegex = try! NSRegularExpression(pattern: "(?<=[.?!])\\s+|\\n+")
             let ns = para as NSString
             var sentences: [String] = []
             var last = 0
-            for m in sentRegex.matches(in: para, range: NSRange(location: 0, length: ns.length)) {
+            for m in splitSentRegex.matches(in: para, range: NSRange(location: 0, length: ns.length)) {
                 let part = ns.substring(with: NSRange(location: last, length: m.range.location - last)).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !part.isEmpty { sentences.append(part) }
                 last = m.range.location + m.range.length
@@ -430,9 +432,8 @@ public enum DictateFormatter {
         let sentenceEnded = trimmedBefore.last.map { ".?!".contains($0) } ?? false
 
         if !sentenceEnded && !isStructuredList {
-            let wordRegex = try! NSRegularExpression(pattern: "^([A-Za-z][A-Za-z']*)")
             let ns = result as NSString
-            if let m = wordRegex.firstMatch(in: result, range: NSRange(location: 0, length: ns.length)) {
+            if let m = leadingWordRegex.firstMatch(in: result, range: NSRange(location: 0, length: ns.length)) {
                 let firstWord = ns.substring(with: m.range(at: 1))
                 let low = firstWord.lowercased()
                 let isI = firstWord == "I" || firstWord.hasPrefix("I'")

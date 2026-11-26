@@ -275,15 +275,16 @@ public enum Rules {
             guard !l.isEmpty else { return "" }
             if has(l, "^(?:•|-|\\*|\\d+\\.)\\s+") { return l }
             // Split line around existing sentence boundaries and frame only >16/>22-word unpunctuated runs.
-            let segRegex = try! NSRegularExpression(pattern: "[^.?!]+[.?!]?")
             let ns = l as NSString
-            let segs = segRegex.matches(in: l, range: NSRange(location: 0, length: ns.length))
+            let segs = fallbackSegRegex.matches(in: l, range: NSRange(location: 0, length: ns.length))
                 .map { ns.substring(with: $0.range).trimmingCharacters(in: .whitespaces) }
                 .filter { !$0.isEmpty }
             return segs.map(frameRun).joined(separator: " ")
         }
         return tidy(capitalizeSentences(lines.joined(separator: "\n")))
     }
+
+    private static let fallbackSegRegex = try! NSRegularExpression(pattern: "[^.?!]+[.?!]?")
 
     /// Everything that is certain and fast. Returns nil for the list part if no explicit ordinal list was spoken.
     public static func apply(_ raw: String, tone: Tone,
@@ -329,7 +330,7 @@ public enum Faithfulness {
     /// The original as the speaker meant it: "Tuesday, I mean Wednesday" -> "Wednesday", fillers out. The AI is allowed
     /// to apply these, so they don't count as dropped words.
     static func intended(_ s: String) -> String {
-        let pre = "(?:\\b(?:\\d{1,2}(?:[: ]\\d{2})?|(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|twenty|thirty|forty|fifty)(?:\\s+(?:oh\\s+(?:one|two|three|four|five|six|seven|eight|nine)|(?:ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen)|(?:twenty|thirty|forty|fifty)(?:\\s+(?:one|two|three|four|five|six|seven|eight|nine))?))?)\\s*(?:am|pm|a\\.m\\.|p\\.m\\.|o'clock)\\b|\\b[\\w:']+\\b)"
+        let pre = "(?:\\b(?:\\d{1,2}(?:[: ]\\d{2})?|(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|twenty|thirty|forty|fifty)(?:\\s+(?:oh\\s+(?:one|two|three|four|five|six|seven|eight|nine)|(?:ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen)|(?:twenty|thirty|forty|fifty)(?:\\s+(?:one|two|three|four|five|six|seven|eight|nine))?))?)\\s*(?:am\\b|pm\\b|a\\.m\\.(?![A-Za-z])|p\\.m\\.(?![A-Za-z])|o'clock\\b)|\\b[\\w:']+\\b)"
         let cue = "[,.]?\\s*(?:no,?\\s*actually|or actually|i mean|no,?\\s*wait|wait no|no,?\\s*sorry|scratch that)[,.]?\\s+"
         var t = Rules.sub(s, "\(pre)\\s*\(cue)", "")
         t = Rules.sub(t, "\\b(basically|you know|like,|um+|uh+)\\b[,]?\\s*", "")

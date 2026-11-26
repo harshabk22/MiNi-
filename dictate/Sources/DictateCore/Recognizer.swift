@@ -180,6 +180,10 @@ public enum SpeechEngine {
         let detector = SpeechDetector(detectionOptions: .init(sensitivityLevel: .medium), reportResults: false)
         let analyzer = SpeechAnalyzer(modules: [transcriber, detector], options: analyzerOptions())
         try await analyzer.setContext(context(vocab))
+        if let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [transcriber, detector],
+                                                                      considering: file.processingFormat) {
+            try await analyzer.prepareToAnalyze(in: format)
+        }
         async let text: String = {
             var s = ""
             for try await r in transcriber.results where r.isFinal { s = SpeechEngine.join(s, String(r.text.characters)) }

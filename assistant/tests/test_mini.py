@@ -383,6 +383,21 @@ class Meetings(unittest.TestCase):
                 pass
             self.assertNotIn("secret-key", mini.search_meetings(target.name, mode="summary"))
             self.assertNotIn("secret-key", mini.search_meetings("", mode="summary"))
+        # Symlink pointing outside ~/Documents/MiniMeetings (even outside SECRET_PATHS) must also be skipped
+        with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False) as tf:
+            tf.write("## TL;DR Summary\nOutside confidential token XYZZY99.\n")
+            outside_path = Path(tf.name)
+        outside_link = mini.MEETINGS / "2026-11-26-outside-link.md"
+        try:
+            outside_link.symlink_to(outside_path)
+            res_out = mini.search_meetings("XYZZY99", mode="summary")
+            self.assertIn("No meeting notes matched", res_out)
+            self.assertNotIn("Outside confidential", res_out)
+            self.assertNotIn("outside-link", mini.search_meetings("", mode="summary"))
+        except OSError:
+            pass
+        finally:
+            outside_path.unlink(missing_ok=True)
 
 
 class Loop(unittest.TestCase):
