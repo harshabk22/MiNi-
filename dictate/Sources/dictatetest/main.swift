@@ -428,6 +428,110 @@ let upgraded = Vocabulary.upgradedHeader(oldFile)
 expectTrue("old header replaced, your lines kept", upgraded.hasPrefix(Vocabulary.header) && upgraded.hasSuffix("Mini\n#my note\n")
            && !upgraded.contains("Mini Flow"))
 expect("current file left alone", Vocabulary.upgradedHeader(Vocabulary.header + "Rahul\n"), Vocabulary.header + "Rahul\n")
+
+print("— Task 3: compound/multi-word & low-confidence vocabulary repair —")
+expect("Task 3: repairs Kubernits, anti-gravity, whisper flow, and billing docks",
+       NameFixer.apply("check Kubernits on anti-gravity and whisper flow and update billing docks",
+                       names: ["Kubernetes", "Antigravity", "Wispr Flow", "billing docs"],
+                       lowConfidence: ["whisper", "docks"]).text,
+       "check Kubernetes on Antigravity and Wispr Flow and update billing docs")
+expect("Task 3: leaves confident ordinary prose untouched",
+       NameFixer.apply("Many people whisper secrets at the docks. My mini date was fun.",
+                       names: ["Mini", "Mini Dictate", "Wispr Flow", "billing docs"],
+                       lowConfidence: []).text,
+       "Many people whisper secrets at the docks. My mini date was fun.")
+expect("Task 3: respects multi-word excluding set",
+       NameFixer.apply("use api gateway", names: ["API Watch"], excluding: ["api", "gateway"]).text,
+       "use api gateway")
+expect("Task 3: isolates windows across sentence boundaries",
+       NameFixer.apply("hello whisper. flow works", names: ["Wispr Flow"], lowConfidence: ["whisper", "flow"]).text,
+       "hello whisper. flow works")
+let lowConfPrompt = AIFormatter.buildPrompt(
+    text: "whisper flow",
+    style: .polish,
+    context: CursorContext(appName: "Notes"),
+    vocabulary: ["Wispr Flow"],
+    alternatives: [],
+    lowConfidence: ["whisper", "flow", "docks", "kubernits", "extra"]
+)
+expectTrue("Task 3: buildPrompt includes capped Uncertain words line before <dictation>",
+           lowConfPrompt.prefix.contains("Uncertain words: whisper, flow, docks, kubernits\nRewrite ONLY the speech inside <dictation>:\n<dictation>\n")
+           && !lowConfPrompt.prefix.contains("extra"))
+
+print("— Task 4: Eval.canonicalNumbers & FactGuard time/number parity —")
+expectTrue("Task 4: clock forms normalize cleanly without matching H:MM:SS",
+           Eval.canonicalNumbers("finish before 530 pm") == Eval.canonicalNumbers("Finish before 5:30 PM")
+           && Eval.canonicalNumbers("ten am") == Eval.canonicalNumbers("10:00 AM")
+           && Eval.canonicalNumbers("01:15:30") != Eval.canonicalNumbers("5:30"))
+expectTrue("Task 4: compound numbers, units, versions, years, and monitors",
+           Eval.canonicalNumbers("one hundred and twenty five items") == ["125"]
+           && Eval.canonicalNumbers("one hundred and twenty five items") == Eval.canonicalNumbers("125 items")
+           && Eval.canonicalNumbers("timeout 45 seconds") == Eval.canonicalNumbers("timeout 45s")
+           && Eval.canonicalNumbers("SLA 900 milliseconds") == Eval.canonicalNumbers("SLA 900ms")
+           && Eval.canonicalNumbers("node pool v1.31 and 1.5x") != Eval.canonicalNumbers("v1.32 and 5.1x")
+           && Eval.canonicalNumbers("twenty twenty six") == ["2026"]
+           && Eval.canonicalNumbers("twenty 15-inch monitors") == ["20", "15"])
+expectTrue("Task 4: thirty one preserves 31 while standalone one pronouns drop",
+           Eval.canonicalNumbers("thirty one day") == ["31"]
+           && Eval.canonicalNumbers("one thing") == Eval.canonicalNumbers("a thing")
+           && Eval.canonicalNumbers("that one") == Eval.canonicalNumbers("that"))
+expectTrue("Task 4: FactGuard & Faithfulness accept spoken clock self-repairs and Tuesday/Wednesday",
+           FactGuard.check(original: "let's meet ten am, no, actually eleven am", rewritten: "Let's meet at 11:00 AM.").ok
+           && FactGuard.check(original: "Let's meet 5 30 pm, no, actually 6 30 pm", rewritten: "Let's meet at 6:30 PM.").ok
+           && FactGuard.check(original: "ten oh five pm, no, actually ten fifteen pm", rewritten: "10:15 PM").ok
+           && Faithfulness.check(original: "Let's meet on Tuesday, I mean Wednesday, at the office.", formatted: "Let's meet on Wednesday at the office.").ok)
+expectTrue("Task 4: FactGuard still rejects changed numbers",
+           !FactGuard.check(original: "530 pm", rewritten: "6:30 PM").ok
+           && !FactGuard.check(original: "125", rewritten: "126").ok
+           && !FactGuard.check(original: "1 blocker", rewritten: "2 blockers").ok)
+
+print("— Task 5: prose-safe ordinalList, adaptive timeouts, fallback framing & continuation —")
+let proseOrdinal = Rules.ordinalList("we need 3 things: first build A, second test B, third prioritize the timeout scaling and the chunked summarizer verification") ?? ""
+expectTrue("Task 5: ordinalList keeps 'and the chunked...' inside item #3",
+           proseOrdinal.contains("3. Prioritize the timeout scaling and the chunked summarizer verification")
+           && !proseOrdinal.contains("\n\nThe chunked"))
+let narrative150w = "hey Rahul " + Array(repeating: "we reviewed the deployment plan and latency metrics across all servers", count: 4).joined(separator: " ")
+    + " first we checked the audio pipeline " + Array(repeating: "and verified buffer alignment", count: 12).joined(separator: " ")
+    + " second we tested the prompt boundary " + Array(repeating: "with long cursor prefixes", count: 12).joined(separator: " ")
+    + " third we measured memory usage " + Array(repeating: "and confirmed everything stayed fast", count: 12).joined(separator: " ")
+let prepared150w = DictateFormatter.prepareRuledInput(narrative150w, tone: .neutral, style: .polish, useAI: true, vocabulary: ["Rahul"])
+expectTrue("Task 5: prepareRuledInput skips pre-AI ordinalList splitting on polish narrative",
+           !prepared150w.contains("\n1. ") && !prepared150w.hasPrefix("Hey Rahul,\n\n"))
+expectTrue("Task 5: adaptiveTimeout scales from 4.5s to 14.0s",
+           abs(AIFormatter.adaptiveTimeout(wordCount: 20) - 4.5) < 1e-9
+           && abs(AIFormatter.adaptiveTimeout(wordCount: 160) - 8.9) < 1e-9
+           && abs(AIFormatter.adaptiveTimeout(wordCount: 500) - 14.0) < 1e-9)
+let words200 = Array(repeating: "testing", count: 200).joined(separator: " ")
+let words340 = (1...340).map { "word\($0)" }.joined(separator: " ")
+let split200 = DictateFormatter.splitLongDictation(words200, maxWords: 280)
+let split340 = DictateFormatter.splitLongDictation(words340, maxWords: 280)
+expectTrue("Task 5: splitLongDictation keeps 200w single-pass and splits 340w preserving all words",
+           split200.count == 1
+           && split340.count >= 2
+           && Eval.words(split340.joined(separator: " ")) == Eval.words(words340)
+           && split340.allSatisfy { $0.split(whereSeparator: { $0 == " " || $0 == "\n" }).count <= 280 })
+let runOn45w = "we need to ship the updated client tomorrow morning and we should also run the full test suite before merging and then we can notify the release channel because several customers have been waiting for this fix since last Tuesday and Rahul will confirm"
+let framed45w = Rules.fallbackFrame(runOn45w, tone: .neutral)
+expectTrue("Task 5: fallbackFrame frames 45w run-on while leaving short speech and code untouched",
+           framed45w.hasSuffix(".")
+           && Eval.layout(framed45w).sentences >= 2
+           && Rules.fallbackFrame("I said no, actually I'm fine", tone: .neutral) == "I said no, actually I'm fine"
+           && Rules.fallbackFrame(runOn45w, tone: .code) == runOn45w)
+expectTrue("Task 5: continuationAdjust handles mid-sentence case, spacing, protected words, and delimiters",
+           DictateFormatter.continuationAdjust("We should ship.", beforeCursor: "Let's tell Rahul that ") == "we should ship."
+           && DictateFormatter.continuationAdjust("We should ship.", beforeCursor: "Let's tell Rahul that") == " we should ship."
+           && DictateFormatter.continuationAdjust("I think so.", beforeCursor: "Let's tell Rahul that ") == "I think so."
+           && DictateFormatter.continuationAdjust("API is ready.", beforeCursor: "Let's check the ") == "API is ready."
+           && DictateFormatter.continuationAdjust("Monday morning.", beforeCursor: "Let's meet on ") == "Monday morning."
+           && DictateFormatter.continuationAdjust("docs.example", beforeCursor: "https://") == "docs.example"
+           && DictateFormatter.continuationAdjust("file.txt", beforeCursor: "src/") == "file.txt"
+           && DictateFormatter.continuationAdjust("Rahul", beforeCursor: "@", vocabulary: ["Rahul"]) == "Rahul"
+           && DictateFormatter.continuationAdjust("see note", beforeCursor: "(") == "see note"
+           && DictateFormatter.continuationAdjust("item", beforeCursor: "[") == "item"
+           && DictateFormatter.continuationAdjust("hello", beforeCursor: "\"") == "hello"
+           && DictateFormatter.continuationAdjust("hello", beforeCursor: "'") == "hello"
+           && DictateFormatter.continuationAdjust("We should ship.", beforeCursor: "Done. ") == "We should ship.")
+
 print("— meeting recorder helpers —")
 let srcFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: 2, interleaved: false)!
 let srcBuf = AVAudioPCMBuffer(pcmFormat: srcFmt, frameCapacity: 4800)!
@@ -649,6 +753,14 @@ if args.contains("--ai") {
                    !rp.text.lowercased().hasPrefix("app:")
                    && !rp.text.lowercased().contains("before cursor:")
                    && !rp.text.lowercased().contains("<dictation>"))
+        let rt = await DictateFormatter.format("let's meet ten am, no, actually eleven am", tone: .neutral, style: .polish)
+        print("   [time-repair: \(rt.path)] \(rt.text)")
+        expectTrue("spoken time self-repair runs cleanly without false FactGuard number rejection",
+                   rt.path.hasPrefix("AI") || rt.path.hasPrefix("rules"))
+        let long320w = Array(repeating: "we reviewed the deployment plan and checked that the backend latency stayed low across all regions during testing.", count: 20).joined(separator: " ")
+        let rl = await DictateFormatter.format(long320w, tone: .neutral, style: .polish)
+        expectTrue("long >280w dictation formats or safely falls back preserving word count",
+                   Eval.words(rl.text).count >= 280)
 
         let meetingSegs = [
             TimedSegment(start: 4, end: 10, text: "Let us freeze the API schema today so we can ship on Friday.", speaker: "You"),

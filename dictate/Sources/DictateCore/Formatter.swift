@@ -111,17 +111,33 @@ public enum Rules {
         var items = pieces.dropFirst().map { $0.trimmingCharacters(in: CharacterSet(charactersIn: " ,.")) }
         guard items.allSatisfy({ !$0.isEmpty }) else { return nil }
         var tail = ""
-        if let lastItem = items.last, let r = lastItem.range(of: "\\s*,?\\s*\\band (the|then|also|we|i|it|please)\\b.*$", options: [.regularExpression, .caseInsensitive]) {
-            tail = String(lastItem[r]).trimmingCharacters(in: CharacterSet(charactersIn: " ,"))
-            if tail.lowercased().hasPrefix("and ") { tail = String(tail.dropFirst(4)) }
-            items[items.count - 1] = String(lastItem[..<r.lowerBound]).trimmingCharacters(in: CharacterSet(charactersIn: " ,"))
+        if let lastItem = items.last {
+            if let r = lastItem.range(of: "\\s*[.?!]\\s*\\band\\b.*$", options: [.regularExpression, .caseInsensitive]) {
+                tail = String(lastItem[r]).trimmingCharacters(in: CharacterSet(charactersIn: " ,.?!"))
+                if tail.lowercased().hasPrefix("and ") { tail = String(tail.dropFirst(4)) }
+                items[items.count - 1] = String(lastItem[..<r.lowerBound]).trimmingCharacters(in: CharacterSet(charactersIn: " ,"))
+            } else if let r = lastItem.range(
+                of: "\\s*,?\\s*\\band\\s+(?=(?:we|i|it)\\s+[\\w']+|(?:then\\s+)?please\\b|the\\s+\\w+(?:\\s+\\w+){0,3}\\s+(?:is|are|was|were|will|would|can|could|should|need|must|starts|ends)\\b).*$",
+                options: [.regularExpression, .caseInsensitive]
+            ) {
+                tail = String(lastItem[r]).trimmingCharacters(in: CharacterSet(charactersIn: " ,"))
+                if tail.lowercased().hasPrefix("and ") { tail = String(tail.dropFirst(4)) }
+                items[items.count - 1] = String(lastItem[..<r.lowerBound]).trimmingCharacters(in: CharacterSet(charactersIn: " ,"))
+            }
         }
         items = items.map { sub($0, "^(\\w+), ", "$1 ").trimmingCharacters(in: CharacterSet(charactersIn: " ,")) }
         var greeting = ""
+        let nonAddressees: Set<String> = [
+            "so", "and", "but", "then", "well", "um", "we", "i", "you", "they", "for", "to", "can", "let",
+            "let's", "we're", "we'll", "we've", "i'm", "i'll", "i've", "you're", "you'll", "they're",
+            "if", "the", "a", "an", "that", "this", "there", "here"
+        ]
         if let g = intro.range(of: "^(hey|hi|hello|dear)\\s*,?\\s*[\\w'-]+\\s*,?\\s*(so\\s*,?\\s*)?", options: [.regularExpression, .caseInsensitive]) {
             let words = intro[g].components(separatedBy: CharacterSet(charactersIn: " ,")).filter { !$0.isEmpty }
-            greeting = "\(words[0].capitalized) \(words[1]),\n\n"
-            intro = String(intro[g.upperBound...])
+            if words.count >= 2 && !nonAddressees.contains(words[1].lowercased()) {
+                greeting = "\(words[0].capitalized) \(words[1]),\n\n"
+                intro = String(intro[g.upperBound...])
+            }
         }
         intro = intro.trimmingCharacters(in: CharacterSet(charactersIn: " .:"))
         var out = greeting
@@ -188,17 +204,87 @@ public enum Rules {
         return nil
     }
 
+    /// Deterministic <2 ms punctuation/sentence framing for unpunctuated >16/>22-word runs when AI fails or skips.
+    public static func fallbackFrame(_ s: String, tone: Tone) -> String {
+        guard tone != .code else { return s }
+        let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return s }
+
+        let clauseBreaks: Set<String> = ["and", "but", "so", "because", "which", "while", "although", "though"]
+        let strongStarters: Set<String> = ["after", "however", "meanwhile", "otherwise", "therefore", "additionally", "finally"]
+        let andClauseNext: Set<String> = ["then", "also", "after", "we", "i", "it", "they", "you", "let's", "please"]
+
+        func frameRun(_ run: String) -> String {
+            let words = run.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
+            let hasTerminalPunct = run.last.map { ".?!:".contains($0) } ?? false
+            let hasComma = run.contains(",")
+            if words.count <= 16 || (hasTerminalPunct && words.count <= 22 && hasComma) {
+                return run
+            }
+            var out: [String] = []
+            var clauseWords = 0
+            var sentWords = 0
+            for (idx, w) in words.enumerated() {
+                let low = w.lowercased().trimmingCharacters(in: CharacterSet.punctuationCharacters)
+                let rem = words.count - idx
+                let prevEndsPunct = out.last?.last.map { ",.;:?!".contains($0) } ?? false
+                let nextLow = idx + 1 < words.count
+                    ? words[idx + 1].lowercased().trimmingCharacters(in: CharacterSet.punctuationCharacters)
+                    : ""
+                if !out.isEmpty && !prevEndsPunct && rem >= 5 {
+                    let isAndBreak = low == "and" && (sentWords >= 14 && andClauseNext.contains(nextLow) || sentWords >= 22)
+                    let isStrongBreak = sentWords >= 14 && (strongStarters.contains(low) || (sentWords >= 22 && ["but", "so", "then"].contains(low)))
+                    if isAndBreak || isStrongBreak {
+                        out[out.count - 1] += "."
+                        out.append(capFirst(w))
+                        sentWords = 1
+                        clauseWords = 1
+                        continue
+                    }
+                    if clauseWords >= 8 && clauseBreaks.contains(low) {
+                        out[out.count - 1] += ","
+                        out.append(w)
+                        clauseWords = 1
+                        sentWords += 1
+                        continue
+                    }
+                }
+                out.append(w)
+                clauseWords += 1
+                sentWords += 1
+            }
+            var joined = out.joined(separator: " ")
+            if !hasTerminalPunct { joined += "." }
+            return joined
+        }
+
+        let lines = trimmed.components(separatedBy: "\n").map { line -> String in
+            let l = line.trimmingCharacters(in: .whitespaces)
+            guard !l.isEmpty else { return "" }
+            if has(l, "^(?:•|-|\\*|\\d+\\.)\\s+") { return l }
+            // Split line around existing sentence boundaries and frame only >16/>22-word unpunctuated runs.
+            let segRegex = try! NSRegularExpression(pattern: "[^.?!]+[.?!]?")
+            let ns = l as NSString
+            let segs = segRegex.matches(in: l, range: NSRange(location: 0, length: ns.length))
+                .map { ns.substring(with: $0.range).trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            return segs.map(frameRun).joined(separator: " ")
+        }
+        return tidy(capitalizeSentences(lines.joined(separator: "\n")))
+    }
+
     /// Everything that is certain and fast. Returns nil for the list part if no explicit ordinal list was spoken.
     public static func apply(_ raw: String, tone: Tone,
                              replacements: [Vocabulary.Replacement] = [],
-                             snippets: [Vocabulary.Snippet] = []) -> String {
+                             snippets: [Vocabulary.Snippet] = [],
+                             allowOrdinalList: Bool = true) -> String {
         var t = removeFillers(raw)
         if let expanded = matchSnippet(t, snippets: snippets) { return expanded }
         if tone == .code { return applyReplacements(t, replacements: replacements) }
         t = selfCorrections(t)
         t = grammar(t)
         t = spokenCommands(t)
-        if let list = ordinalList(t) { t = list }
+        if allowOrdinalList, let list = ordinalList(t) { t = list }
         t = applyReplacements(t, replacements: replacements)
         return capitalizeSentences(t.trimmingCharacters(in: .whitespacesAndNewlines))
     }
@@ -231,7 +317,9 @@ public enum Faithfulness {
     /// The original as the speaker meant it: "Tuesday, I mean Wednesday" -> "Wednesday", fillers out. The AI is allowed
     /// to apply these, so they don't count as dropped words.
     static func intended(_ s: String) -> String {
-        var t = Rules.sub(s, "\\b[\\w:']+\\s*[,.]?\\s*(?:no,?\\s*actually|or actually|i mean|no,?\\s*wait|no,? sorry|scratch that)[,.]?\\s+", "")
+        let pre = "(?:\\b(?:\\d{1,2}(?:[: ]\\d{2})?|(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|twenty|thirty|forty|fifty)(?:\\s+(?:oh\\s+(?:one|two|three|four|five|six|seven|eight|nine)|(?:ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen)|(?:twenty|thirty|forty|fifty)(?:\\s+(?:one|two|three|four|five|six|seven|eight|nine))?))?)\\s*(?:am|pm|a\\.m\\.|p\\.m\\.|o'clock)\\b|\\b[\\w:']+\\b)"
+        let cue = "[,.]?\\s*(?:no,?\\s*actually|or actually|i mean|no,?\\s*wait|wait no|no,?\\s*sorry|scratch that)[,.]?\\s+"
+        var t = Rules.sub(s, "\(pre)\\s*\(cue)", "")
         t = Rules.sub(t, "\\b(basically|you know|like,|um+|uh+)\\b[,]?\\s*", "")
         return t
     }
@@ -262,8 +350,7 @@ public enum Faithfulness {
     }
 
     static func numbers(_ s: String) -> Set<String> {
-        Set(Eval.words(s.replacingOccurrences(of: "(?m)^\\s*\\d+\\.\\s+", with: "", options: .regularExpression))
-            .filter { $0.first?.isNumber == true })
+        Set(Eval.canonicalNumbers(s.replacingOccurrences(of: "(?m)^\\s*\\d+\\.\\s+", with: "", options: .regularExpression)))
     }
 
     static func wordCount(_ s: String) -> Int {

@@ -67,13 +67,13 @@ final class DictateHUD: NSObject {
 
     // MARK: states
 
-    func showListening(handsFree: Bool) {
+    func showListening(handsFree: Bool, limitSeconds: Int = 180) {
         hideTimer?.invalidate()
         primary = nil; secondary = nil
         currentText = ""
         label.stringValue = handsFree ? "Listening — tap Fn to stop" : "Listening…"
         label.textColor = .secondaryLabelColor
-        timerLabel.stringValue = handsFree ? "1:00" : ""
+        timerLabel.stringValue = handsFree ? String(format: "%d:%02d", limitSeconds / 60, limitSeconds % 60) : ""
         levels.reset(); levels.color = .systemRed
         layoutPill()
         show()

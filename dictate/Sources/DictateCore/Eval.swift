@@ -37,6 +37,269 @@ public enum Eval {
         return out
     }
 
+    private enum CanonTokKind {
+        case word(String)
+        case spoken(Int)
+        case digits(String)
+    }
+
+    private struct CanonTok {
+        var kind: CanonTokKind
+        let hadHyphenAfter: Bool
+        let hadCommaAfter: Bool
+    }
+
+    private static let canonClockRegex = try! NSRegularExpression(pattern: "(?<!:)\\b(\\d{1,2}):(\\d{2})(?!\\d|:)\\b")
+    private static let canonTokRegex = try! NSRegularExpression(pattern: "[a-z0-9]+(?:[.:'][a-z0-9]+)*")
+    private static let nonYearFollowingNouns: Set<String> = [
+        "am", "pm", "oclock", "ms", "s", "sec", "secs", "second", "seconds",
+        "min", "mins", "minute", "minutes", "hour", "hours", "hr", "hrs",
+        "day", "days", "week", "weeks", "month", "months", "year", "years",
+        "item", "items", "chair", "chairs", "table", "tables", "monitor", "monitors",
+        "dollar", "dollars", "buck", "bucks", "cent", "cents", "percent",
+        "inch", "inches", "foot", "feet", "mile", "miles", "kg", "g", "mg", "lb", "lbs",
+        "mb", "gb", "tb", "kb", "px", "x", "blocker", "blockers", "thing", "things",
+        "time", "times", "people", "person", "user", "users"
+    ]
+    private static let onePrevDeterminers: Set<String> = [
+        "this", "that", "which", "each", "every", "some", "any", "no", "another"
+    ]
+    private static let oneFollowingNouns: Set<String> = [
+        "thing", "issue", "bug", "item", "point", "reason", "person", "way", "more", "other", "day", "time"
+    ]
+    private static let countableUnitsBlockingForOne: Set<String> = [
+        "blocker", "blockers", "second", "seconds", "sec", "secs", "minute", "minutes", "min", "mins",
+        "hour", "hours", "hr", "hrs", "week", "weeks", "month", "months", "year", "years",
+        "dollar", "dollars", "percent", "item", "items", "x", "s", "ms"
+    ]
+
+    /// Canonical number representations for FactGuard/MeetingSummarizer verification:
+    /// preserves decimals/versions, normalizes clock/unit forms and compound spoken numbers/years,
+    /// and ignores standalone non-numeric "one" pronouns only after compound folding.
+    public static func canonicalNumbers(_ s: String) -> [String] {
+        var t = s.lowercased().replacingOccurrences(of: "’", with: "'")
+        t = t.replacingOccurrences(of: "(?<=\\d),(?=\\d{3}\\b)", with: "", options: .regularExpression)
+        t = t.replacingOccurrences(of: "(?<![a-z])a\\.m\\.?(?![a-z])", with: "am", options: .regularExpression)
+        t = t.replacingOccurrences(of: "(?<![a-z])p\\.m\\.?(?![a-z])", with: "pm", options: .regularExpression)
+        t = t.replacingOccurrences(of: "\\bo'clock\\b", with: "oclock", options: .regularExpression)
+        t = t.replacingOccurrences(of: "\\bv(\\d+(?:\\.\\d+)*)\\b", with: "$1", options: .regularExpression)
+        t = t.replacingOccurrences(of: "(?<=\\d)(am|pm|ms|s|sec|secs|second|seconds|min|mins|minute|minutes|x)\\b",
+                                   with: " $1", options: .regularExpression)
+
+        // Normalize H:00 -> H and H:MM -> HMM (guarded against H:MM:SS).
+        let nsClock = t as NSString
+        for m in canonClockRegex.matches(in: t, range: NSRange(location: 0, length: nsClock.length)).reversed() {
+            let hStr = nsClock.substring(with: m.range(at: 1))
+            let mStr = nsClock.substring(with: m.range(at: 2))
+            guard let hVal = Int(hStr) else { continue }
+            let rep = mStr == "00" ? "\(hVal)" : "\(hVal)\(mStr)"
+            t = (t as NSString).replacingCharacters(in: m.range, with: rep)
+        }
+
+        let ns = t as NSString
+        let matches = canonTokRegex.matches(in: t, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return [] }
+
+        // Pass A: classify raw tokens and record trailing '-' / ','.
+        var passA: [CanonTok] = []
+        passA.reserveCapacity(matches.count)
+        for m in matches {
+            let raw = ns.substring(with: m.range)
+            let afterIdx = m.range.location + m.range.length
+            let nextChar: String = afterIdx < ns.length ? ns.substring(with: NSRange(location: afterIdx, length: 1)) : ""
+            let hyp = nextChar == "-"
+            let com = nextChar == ","
+            if raw.first?.isNumber == true {
+                passA.append(CanonTok(kind: .digits(raw), hadHyphenAfter: hyp, hadCommaAfter: com))
+            } else if let u = units[raw] {
+                passA.append(CanonTok(kind: .spoken(u), hadHyphenAfter: hyp, hadCommaAfter: com))
+            } else if let te = tens[raw] {
+                passA.append(CanonTok(kind: .spoken(te), hadHyphenAfter: hyp, hadCommaAfter: com))
+            } else {
+                passA.append(CanonTok(kind: .word(raw), hadHyphenAfter: hyp, hadCommaAfter: com))
+            }
+        }
+
+        func isWord(_ tok: CanonTok, _ w: String) -> Bool {
+            if case .word(let s) = tok.kind { return s == w }
+            return false
+        }
+        func spokenVal(_ tok: CanonTok) -> Int? {
+            if case .spoken(let v) = tok.kind { return v }
+            return nil
+        }
+        func intVal(_ tok: CanonTok) -> (val: Int, isSpoken: Bool)? {
+            switch tok.kind {
+            case .spoken(let v): return (v, true)
+            case .digits(let s):
+                if !s.contains("."), !s.contains(":"), let v = Int(s) { return (v, false) }
+                return nil
+            case .word: return nil
+            }
+        }
+
+        // Pass B: fold tens (20..90) + units (1..9).
+        var passB: [CanonTok] = []
+        var i = 0
+        while i < passA.count {
+            if let a = spokenVal(passA[i]), a >= 20, a % 10 == 0,
+               i + 1 < passA.count, let b = spokenVal(passA[i + 1]), b > 0, b < 10 {
+                passB.append(CanonTok(kind: .spoken(a + b),
+                                      hadHyphenAfter: passA[i + 1].hadHyphenAfter,
+                                      hadCommaAfter: passA[i + 1].hadCommaAfter))
+                i += 2
+                continue
+            }
+            passB.append(passA[i]); i += 1
+        }
+
+        // Pass C1: fold N hundred [and] M.
+        var passC1: [CanonTok] = []
+        i = 0
+        while i < passB.count {
+            if let n = spokenVal(passB[i]), n > 0, n < 100,
+               i + 1 < passB.count, isWord(passB[i + 1], "hundred") {
+                var total = n * 100
+                var next = i + 2
+                if next + 1 < passB.count, isWord(passB[next], "and"),
+                   let rem = spokenVal(passB[next + 1]), rem > 0, rem < 100 {
+                    total += rem
+                    next += 2
+                } else if next < passB.count, let rem = spokenVal(passB[next]), rem > 0, rem < 100 {
+                    total += rem
+                    next += 1
+                }
+                passC1.append(CanonTok(kind: .spoken(total),
+                                       hadHyphenAfter: passB[next - 1].hadHyphenAfter,
+                                       hadCommaAfter: passB[next - 1].hadCommaAfter))
+                i = next
+                continue
+            }
+            passC1.append(passB[i]); i += 1
+        }
+
+        // Pass C2: fold thousand / million with optional remainder (< scale) across optional bridging "and".
+        var passC2: [CanonTok] = []
+        i = 0
+        while i < passC1.count {
+            if let val = intVal(passC1[i])?.val, val > 0, i + 1 < passC1.count,
+               isWord(passC1[i + 1], "million") || isWord(passC1[i + 1], "thousand") {
+                let isMillion = isWord(passC1[i + 1], "million")
+                var total = val * (isMillion ? 1_000_000 : 1_000)
+                var next = i + 2
+                if isMillion, next + 1 < passC1.count, let rem = spokenVal(passC1[next]), rem > 0, rem < 1000,
+                   isWord(passC1[next + 1], "thousand") {
+                    total += rem * 1_000
+                    next += 2
+                }
+                if next + 1 < passC1.count, isWord(passC1[next], "and"),
+                   let rem = spokenVal(passC1[next + 1]), rem > 0, rem < 1000 {
+                    total += rem
+                    next += 2
+                } else if next < passC1.count, let rem = spokenVal(passC1[next]), rem > 0, rem < 1000 {
+                    total += rem
+                    next += 1
+                }
+                passC2.append(CanonTok(kind: .spoken(total),
+                                       hadHyphenAfter: passC1[next - 1].hadHyphenAfter,
+                                       hadCommaAfter: passC1[next - 1].hadCommaAfter))
+                i = next
+                continue
+            }
+            passC2.append(passC1[i]); i += 1
+        }
+
+        // Pass D: fold 2-part clock times immediately preceding am/pm/oclock ("5 30 pm", "ten oh five pm", "ten fifteen pm").
+        var passD: [CanonTok] = []
+        i = 0
+        while i < passC2.count {
+            if let h = intVal(passC2[i])?.val, (1...12).contains(h) {
+                if i + 3 < passC2.count,
+                   isWord(passC2[i + 1], "oh") || isWord(passC2[i + 1], "o"),
+                   let m = intVal(passC2[i + 2])?.val, (1...9).contains(m),
+                   isWord(passC2[i + 3], "am") || isWord(passC2[i + 3], "pm") || isWord(passC2[i + 3], "oclock") {
+                    passD.append(CanonTok(kind: .digits("\(h)0\(m)"),
+                                          hadHyphenAfter: passC2[i + 2].hadHyphenAfter,
+                                          hadCommaAfter: passC2[i + 2].hadCommaAfter))
+                    i += 3
+                    continue
+                }
+                if i + 2 < passC2.count,
+                   let m = intVal(passC2[i + 1])?.val, (0...59).contains(m),
+                   isWord(passC2[i + 2], "am") || isWord(passC2[i + 2], "pm") || isWord(passC2[i + 2], "oclock") {
+                    let rep = m == 0 ? "\(h)" : String(format: "%d%02d", h, m)
+                    passD.append(CanonTok(kind: .digits(rep),
+                                          hadHyphenAfter: passC2[i + 1].hadHyphenAfter,
+                                          hadCommaAfter: passC2[i + 1].hadCommaAfter))
+                    i += 2
+                    continue
+                }
+            }
+            passD.append(passC2[i]); i += 1
+        }
+
+        // Pass E: fold spoken years (e.g. "twenty twenty six" -> "2026") when NOT followed by unit/clock nouns.
+        var passE: [CanonTok] = []
+        i = 0
+        while i < passD.count {
+            if let a = spokenVal(passD[i]), (18...20).contains(a), i + 1 < passD.count {
+                if let b = spokenVal(passD[i + 1]), (10...99).contains(b), !passD[i + 1].hadHyphenAfter {
+                    let nextWord: String? = (i + 2 < passD.count) ? { if case .word(let w) = passD[i + 2].kind { return w }; return nil }() : nil
+                    if nextWord == nil || !nonYearFollowingNouns.contains(nextWord!) {
+                        passE.append(CanonTok(kind: .spoken(a * 100 + b),
+                                              hadHyphenAfter: passD[i + 1].hadHyphenAfter,
+                                              hadCommaAfter: passD[i + 1].hadCommaAfter))
+                        i += 2
+                        continue
+                    }
+                }
+                if i + 2 < passD.count,
+                   isWord(passD[i + 1], "oh") || isWord(passD[i + 1], "o"),
+                   let b = spokenVal(passD[i + 2]), (1...9).contains(b), !passD[i + 2].hadHyphenAfter {
+                    let nextWord: String? = (i + 3 < passD.count) ? { if case .word(let w) = passD[i + 3].kind { return w }; return nil }() : nil
+                    if nextWord == nil || !nonYearFollowingNouns.contains(nextWord!) {
+                        passE.append(CanonTok(kind: .spoken(a * 100 + b),
+                                              hadHyphenAfter: passD[i + 2].hadHyphenAfter,
+                                              hadCommaAfter: passD[i + 2].hadCommaAfter))
+                        i += 3
+                        continue
+                    }
+                }
+            }
+            passE.append(passD[i]); i += 1
+        }
+
+        // Pass F: ignore remaining standalone non-numeric "one" pronouns AFTER all compound folding.
+        func wordAt(_ idx: Int) -> String? {
+            guard passE.indices.contains(idx) else { return nil }
+            if case .word(let w) = passE[idx].kind { return w }
+            return nil
+        }
+
+        var out: [String] = []
+        for idx in 0..<passE.count {
+            let tok = passE[idx]
+            switch tok.kind {
+            case .spoken(let v):
+                if v == 1 {
+                    let prevW = wordAt(idx - 1)
+                    let nextW = wordAt(idx + 1)
+                    let afterDet = prevW.map { onePrevDeterminers.contains($0) } ?? false && !tok.hadHyphenAfter
+                    let forOne = prevW == "for" && !tok.hadHyphenAfter && !(nextW.map { countableUnitsBlockingForOne.contains($0) } ?? false)
+                    let oneOfThe = nextW == "of" && wordAt(idx + 2) == "the"
+                    let beforeOneNoun = !tok.hadHyphenAfter && (nextW.map { oneFollowingNouns.contains($0) } ?? false)
+                    if afterDet || forOne || oneOfThe || beforeOneNoun { continue }
+                }
+                out.append(String(v))
+            case .digits(let d):
+                out.append(d)
+            case .word:
+                continue
+            }
+        }
+        return out
+    }
+
     /// Lowercased words without punctuation, spoken and comma-grouped numbers normalized ("$3,000" -> "3000", "twenty-five" -> "25").
     public static func words(_ s: String) -> [String] {
         let grouped = s.replacingOccurrences(of: "(?<=\\d),(?=\\d{3}\\b)", with: "", options: .regularExpression)

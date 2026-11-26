@@ -36,7 +36,10 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     static let holdDelay = 0.35                   // hold this long → push-to-talk
     static let tapMax = 0.30                      // shorter than this = a tap
     static let tripleWindow = 1.2                 // 3 taps within this many seconds → hands-free
-    static let handsFreeLimit = 60                // seconds
+    var handsFreeSeconds: Int {
+        let raw = UserDefaults.standard.object(forKey: "handsFreeSeconds") as? Int ?? 180
+        return min(600, max(30, raw))
+    }
 
     var statusItem: NSStatusItem!
     let hud = DictateHUD()
@@ -537,7 +540,7 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         savedFocusElement = pendingFocusElement
         savedCursorContext = pendingCursorContext
         status = hf ? "Listening (hands-free)" : "Listening"
-        hud.showListening(handsFree: hf)
+        hud.showListening(handsFree: hf, limitSeconds: handsFreeSeconds)
         play("Tink")
         if hf { startCountdown() }
         // Load the AI model while the user speaks (it is unloaded after a pause and would cost ~3.5 s at release).
@@ -629,13 +632,14 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     }
 
     func startCountdown() {
-        secondsLeft = Self.handsFreeLimit
+        let limit = handsFreeSeconds
+        secondsLeft = limit
         countdown?.invalidate()
         countdown = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             guard let self, self.recording else { self?.countdown?.invalidate(); return }
             self.secondsLeft -= 1
             self.hud.updateTimer(secondsLeft: max(0, self.secondsLeft))
-            if self.secondsLeft <= 0 { diag("hands-free reached 1 minute — stopping"); self.finishRecording() }
+            if self.secondsLeft <= 0 { diag("hands-free reached \(limit)s — stopping"); self.finishRecording() }
         }
     }
 
@@ -709,10 +713,12 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                 }
                 return
             }
-            let result = await DictateFormatter.format(raw, tone: tone, style: style, useAI: ai, vocabulary: vocab,
-                                                       replacements: reps, snippets: snips, alternatives: heardRes.alternatives,
-                                                       cursorContext: ctx)
-            await self.deliver(result, heard: raw, to: app, savedFocus: savedFocus, seq: mySeq, startedAt: runStartedAt)
+            let rawResult = await DictateFormatter.format(raw, tone: tone, style: style, useAI: ai, vocabulary: vocab,
+                                                          replacements: reps, snippets: snips, alternatives: heardRes.alternatives,
+                                                          cursorContext: ctx, lowConfidence: heardRes.lowConfidence)
+            let finalText = tone == .code ? rawResult.text
+                : DictateFormatter.continuationAdjust(rawResult.text, beforeCursor: ctx?.beforeCursor, vocabulary: vocab)
+            await self.deliver(rawResult.withText(finalText), heard: raw, to: app, savedFocus: savedFocus, seq: mySeq, startedAt: runStartedAt)
         }
     }
 
