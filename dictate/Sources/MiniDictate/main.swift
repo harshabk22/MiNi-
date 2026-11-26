@@ -935,17 +935,23 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     func handleFinishedMeeting(files: MeetingSessionFiles, hints: [SpeakerHint]) {
         diag("meeting stopped duration=\(Int(files.durationSeconds))s hints=\(hints.count)")
         let vocabSnapshot = vocab
+        let replacementsSnapshot = replacements
         let keepAudio = keepMeetingAudio
         let aiEnabled = useAI
         hud.showMeetingWorking("Transcribing meeting…")
         status = "Transcribing meeting…"
         Task { [weak self] in
             let locale = await MeetingTranscriber.resolveMeetingLocale()
-            let youRaw = (try? await MeetingTranscriber.transcribeFile(files.youURL, trackSpeaker: "You",
-                                                                       locale: locale, vocab: vocabSnapshot)) ?? []
+            let youTranscribed = (try? await MeetingTranscriber.transcribeFile(files.youURL, trackSpeaker: "You",
+                                                                               locale: locale, vocab: vocabSnapshot)) ?? []
+            let youRaw = MeetingTranscriber.cleanSegments(youTranscribed, vocabulary: vocabSnapshot, replacements: replacementsSnapshot)
             let othersRaw: [TimedSegment] = if let oURL = files.othersURL {
-                (try? await MeetingTranscriber.transcribeFile(oURL, trackSpeaker: "",
-                                                              locale: locale, vocab: vocabSnapshot)) ?? []
+                MeetingTranscriber.cleanSegments(
+                    (try? await MeetingTranscriber.transcribeFile(oURL, trackSpeaker: "",
+                                                                  locale: locale, vocab: vocabSnapshot)) ?? [],
+                    vocabulary: vocabSnapshot,
+                    replacements: replacementsSnapshot
+                )
             } else { [] }
             let stillDictating = await MainActor.run { self?.recording ?? false }
             if !stillDictating { await MeetingTranscriber.releaseModels() }
