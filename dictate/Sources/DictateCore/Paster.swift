@@ -148,6 +148,7 @@ public enum Paster {
             guard NSWorkspace.shared.frontmostApplication?.processIdentifier == app.processIdentifier else { return .wrongApp }
             try? await Task.sleep(nanoseconds: 80_000_000)      // let it restore keyboard focus to its text box
         }
+        if isSecureInputActive { return .secure }
         let focus = FocusProbe.focused(in: app)
         if isSecureInputActive || focus.secure { return .secure }
         let before = FocusProbe.focusedValue(in: app)
