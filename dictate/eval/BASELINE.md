@@ -80,3 +80,18 @@ Findings and decisions:
 - **The word list matters most:** adding the speaker's own terms (GitHub, codebase, AGY CLI…) gave the best result.
 - Indian English models (en-IN) were tried and were not better; Apple's DictationTranscriber in en-IN switched words
   into another language.
+
+### Audit: old app vs new app, same 32 clips (2026-12-06)
+
+The table above mixes setups: its "Clean rewrite 87.8%" row is the *new* guarded code, not the old app, and its
+"95.3%" row had SpeechDetector off, which was then restored. This re-measures each setup as it actually ships, on one
+frozen copy of 32 labelled clips (8 of the 40 were deleted by the old app's clip rotation before the fix was installed).
+
+| setup | word accuracy | exact | layout match | speech WER | cleanup changed |
+|---|---|---|---|---|---|
+| old app (5a6c4b3): Clean rewrite on, vocab Mini + Harsha | 73.6% | 6% | 47% | 4.7% | – |
+| **new default: rules only, user word list, SpeechDetector on** | **96.5%** | **47%** | **94%** | 4.7% | 2.8% |
+| new + Smart formatting (AI light) | 95.4% | 44% | 78% | 4.7% | 4.5% |
+| new + Clean rewrite (guarded) | 89.4% | 6% | 69% | 4.7% | 11.2% |
+
+Old-app numbers come from 5a6c4b3 with only its eval harness patched to use those settings.
