@@ -49,8 +49,8 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     var vocab: [String] = []
     var replacements: [Vocabulary.Replacement] = []
     var snippets: [Vocabulary.Snippet] = []
-    var useAI = UserDefaults.standard.object(forKey: "useAI") as? Bool ?? true
-    var cleanRewrite = UserDefaults.standard.object(forKey: "cleanRewrite") as? Bool ?? true
+    var useAI = UserDefaults.standard.object(forKey: "useAI") as? Bool ?? false   // off: rules keep your words best (eval/BASELINE.md)
+    var cleanRewrite = UserDefaults.standard.object(forKey: "cleanRewrite") as? Bool ?? false   // off: keep your own words
     var formatStyle: DictateCore.FormatStyle { cleanRewrite ? .polish : .literal }
     var sounds = UserDefaults.standard.bool(forKey: "sounds")
     let historyStore = HistoryStore()
@@ -286,6 +286,11 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             sub.addItem(item)
         }
         recent.submenu = sub; menu.addItem(recent)
+        if !history.isEmpty {
+            let raw = NSMenuItem(title: "Paste Last As Heard (no cleanup)  ⌃⌥⌘V", action: #selector(pasteLastAsHeardFromMenu), keyEquivalent: "")
+            raw.target = self; raw.toolTip = "Pastes exactly what the speech model heard. Undo the cleaned version first with ⌘Z."
+            menu.addItem(raw)
+        }
         menu.addItem(.separator())
         toggle(menu, "Smart formatting", useAI && AIFormatter.shared.isAvailable, #selector(toggleAI))
         if useAI && AIFormatter.shared.isAvailable {
@@ -409,6 +414,11 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             if !recording && KeyPolicy.isPasteLastShortcut(code: code, flags: event.flags.rawValue) && !history.isEmpty {
                 swallowPasteLastUp = true
                 DispatchQueue.main.async { self.pasteLast() }
+                return true
+            }
+            if !recording && KeyPolicy.isPasteHeardShortcut(code: code, flags: event.flags.rawValue) && !history.isEmpty {
+                swallowPasteLastUp = true
+                DispatchQueue.main.async { self.pasteLast(asHeard: true) }
                 return true
             }
             // macOS sends an Escape by itself the instant 🌐 goes down (or up to ~0.5 s later): keep it away from
@@ -655,9 +665,17 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         closeMic()
     }
 
+    @MainActor @objc func pasteLastAsHeardFromMenu() { pasteLast(asHeard: true) }
+
+    /// Paste the last dictation again. asHeard: the raw transcript, before any cleanup or rewrite (undo a bad rewrite
+    /// with ⌘Z, then ⌃⌥⌘V).
     @MainActor
-    func pasteLast() {
-        guard !pastingLast, let last = history.first else { return }
+    func pasteLast(asHeard: Bool = false) {
+        guard !pastingLast, let entry = history.first else { return }
+        let heardText = entry.heard.trimmingCharacters(in: .whitespacesAndNewlines)
+        let last = asHeard && !heardText.isEmpty
+            ? HistoryEntry(text: heardText, heard: entry.heard, path: "as heard", app: entry.app, date: entry.date)
+            : entry
         pastingLast = true
         let app = NSWorkspace.shared.frontmostApplication
         Task { @MainActor in

@@ -407,7 +407,8 @@ public enum FactGuard {
         "here is", "here's the", "here's a", "sure,", "sure!", "certainly,",
         "output:", "i can't", "i cannot", "i'm sorry", "sorry, i can't",
         "app:", "before cursor:", "spelling hints", "speech guesses:",
-        "uncertain asr words:", "uncertain words:", "<dictation>", "</dictation>"
+        "uncertain asr words:", "uncertain words:", "<dictation>", "</dictation>",
+        "rewrite the following", "here is the cleaned", "here is the rewritten", "cleaned text:"
     ]
     static let nonNameStarters: Set<String> = ["ok", "okay", "alright", "yeah", "yep", "nope", "um", "uh", "email", "emails", "wifi", "online", "apps", "app", "ui", "api"]
 
@@ -473,6 +474,64 @@ public enum FactGuard {
         let o = Faithfulness.wordCount(meant), r = Faithfulness.wordCount(rewritten)
         guard r >= max(1, Int(Double(o) * 0.5)) else { return (false, "too short") }
         guard r <= max(o + 2, Int((Double(o) * 1.6).rounded(.up))) else { return (false, "too long") }
+        let drift = wordDrift(original: meant, rewritten: rewritten, vocabulary: vocabulary)
+        // Your words, not the model's: at most 1 content word dropped or invented per ~12 (8%), counted together.
+        let allowed = max(1, Int(Double(drift.originalCount) * 0.08))
+        guard drift.dropped.count + drift.added.count <= allowed else {
+            let detail = (drift.dropped.map { "-\($0)" } + drift.added.map { "+\($0)" }).prefix(4).joined(separator: " ")
+            return (false, "words changed: \(detail)")
+        }
         return (true, "ok")
+    }
+
+    /// Words a polish rewrite may freely drop: fillers and hedges that carry no meaning.
+    static let droppableFillers: Set<String> = ["now", "so", "just", "very", "really", "like", "basically", "actually",
+        "well", "okay", "ok", "right", "um", "uh", "you", "know", "kind", "sort", "down", "out", "up", "all"]
+    /// Small grammar words a rewrite may add or remove when fixing sentences.
+    static let grammarWords: Set<String> = ["am", "was", "were", "has", "have", "had", "will", "would", "can", "do", "does",
+        "did", "been", "being", "which", "who", "there", "their", "these", "those", "its", "my", "your", "our", "his", "her",
+        "them", "they", "he", "she", "us", "by", "from", "as", "if", "but", "into", "about", "any", "some", "what", "how"]
+
+    /// "don't" -> "do not", so a contraction the model expands is not counted as a change.
+    static func expandContractions(_ s: String) -> String {
+        var t = s.replacingOccurrences(of: "’", with: "'")
+        for (a, b) in [("won't", "will not"), ("can't", "can not"), ("cannot", "can not"), ("n't", " not"), ("'re", " are"),
+                       ("'ll", " will"), ("'ve", " have"), ("'m", " am"), ("'d", " would")] {
+            t = t.replacingOccurrences(of: a, with: b, options: .caseInsensitive)
+        }
+        return t
+    }
+
+    /// Content words the rewrite lost or invented. A word replaced by a similar-sounding or similar-spelled one
+    /// ("basis" -> "base", "Subgeons" -> "subagents", "Raol" -> "Rahul") is a repair, not a change of words.
+    public static func wordDrift(original: String, rewritten: String, vocabulary: [String] = [])
+        -> (dropped: [String], added: [String], originalCount: Int) {
+        let a = Faithfulness.words(expandContractions(original))
+        let b = Faithfulness.words(expandContractions(rewritten))
+        var inB = [String: Int](), inA = [String: Int]()
+        for w in b { inB[w, default: 0] += 1 }
+        for w in a { inA[w, default: 0] += 1 }
+        var missing: [String] = [], extra: [String] = []
+        var bLeft = inB
+        for w in a { if let n = bLeft[w], n > 0 { bLeft[w] = n - 1 } else { missing.append(w) } }
+        var aLeft = inA
+        for w in b { if let n = aLeft[w], n > 0 { aLeft[w] = n - 1 } else { extra.append(w) } }
+        func similar(_ x: String, _ y: String) -> Bool {
+            if x.count >= 4 && y.count >= 4 && (x.hasPrefix(y) || y.hasPrefix(x)) { return true }   // work / working
+            return NameFixer.similarity(x, y) >= 0.5 || (x.count >= 3 && NameFixer.phoneticKey(x) == NameFixer.phoneticKey(y))
+        }
+        var usedExtra = Set<Int>()
+        var dropped: [String] = []
+        for m in missing {
+            if let j = extra.indices.first(where: { !usedExtra.contains($0) && similar(m, extra[$0]) }) {
+                usedExtra.insert(j); continue
+            }
+            if droppableFillers.contains(m) || grammarWords.contains(m) { continue }
+            dropped.append(m)
+        }
+        let vocabWords = Set(vocabulary.flatMap { Eval.words($0) })
+        let added = extra.indices.filter { !usedExtra.contains($0) }.map { extra[$0] }
+            .filter { !grammarWords.contains($0) && !vocabWords.contains($0) }
+        return (dropped, added, a.count)
     }
 }

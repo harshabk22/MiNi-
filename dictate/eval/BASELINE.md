@@ -52,3 +52,31 @@ it. The model is now loaded when dictation starts, while you speak.
 
 Same output in both cases. Speech WER unchanged (3.0%). One synthetic clip ("Remind the team…", voice Tara) is
 misheard in about 1 of 4 runs whether or not the model is prepared; the test feeds audio 5× faster than real time.
+
+## Real recordings: what changes your words (2026-12-06)
+
+Personal test set: 40 push-to-talk clips from one speaker (Indian English, technical instructions), labelled with what
+was actually said. Run: `.build/dictatetest --eval --eval-dir <clips> --user-vocab [--ai] [--style polish]`.
+"Cleanup changed" = share of the heard words that formatting rewrote.
+
+| setup | clips | word accuracy | speech WER | cleanup changed | layout match |
+|---|---|---|---|---|---|
+| before: SpeechDetector on, demo names, rules only | 40 | 94.4% | 5.6% | – | 95% |
+| SpeechDetector off, demo names, rules only | 37 | 94.0% | 6.0% | 0.3% | 78% |
+| SpeechDetector off, your word list, rules only | 37 | **95.3%** | 6.0% | 3.4% | 78% |
+| …+ on-device AI, light cleanup | 36 | 92.7% | 6.2% | 6.6% | 61% |
+| …+ on-device AI, Clean rewrite | 33 | 87.8% | 5.3% | 12.6% | 70% |
+
+(Clip counts fall because the app deleted the oldest clips during the runs; labelled clips are now kept.)
+
+Findings and decisions:
+- **SpeechDetector stays.** Without it, 4 clips got better ("diluting" → deleting, "conform" → confirm) and 5 got worse
+  ("Note" → "Not", "this field" → "his field"); the WER change is within run-to-run noise (±0.7 points), while sentence
+  punctuation got clearly worse (layout match 95% → 78%).
+- **The on-device AI lowers accuracy for this kind of dictation**, even in light mode: it turns statements into questions
+  and invents bullet lists. AI formatting is now off by default and Clean rewrite is opt-in.
+- **Clean rewrite is guarded word by word** (`FactGuard.wordDrift`): at most 1 content word dropped or invented per 12,
+  sound-alike repairs allowed. All 6 harmful rewrites from real history are regression tests.
+- **The word list matters most:** adding the speaker's own terms (GitHub, codebase, AGY CLI…) gave the best result.
+- Indian English models (en-IN) were tried and were not better; Apple's DictationTranscriber in en-IN switched words
+  into another language.

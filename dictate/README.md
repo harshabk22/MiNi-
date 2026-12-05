@@ -26,7 +26,14 @@ Run `scripts/create-signing-cert.sh` once to avoid that.
 | Tap Fn ×3 | Hands-free; tap Fn to stop (auto-stops after 1 minute) |
 | Esc while listening | Cancel |
 | Say "new line", "new paragraph", "bullet" | Exact layout |
-| Menu → Names & words… | Teach it names it mishears |
+| ⌃⌘V | Paste the last dictation again |
+| ⌃⌥⌘V | Paste the last dictation **as heard** — no cleanup (undo a bad cleanup with ⌘Z first) |
+| Menu → Names & words… | Teach it names and terms it mishears (`wrong -> right` for exact fixes) |
+
+Cleanup keeps your own words by default: fixed rules for fillers, spoken commands, self-corrections and lists, with no
+AI (measured as the most faithful, see `eval/BASELINE.md`). **Smart formatting** (Apple's on-device AI) and **Clean
+rewrite** in the menu are opt-in; a Clean rewrite is still rejected (and the rule-based text used) if it drops, swaps or adds more than
+about 1 in 12 of your words.
 
 ## Source
 | Path | What |
@@ -47,6 +54,8 @@ Run `scripts/create-signing-cert.sh` once to avoid that.
 .build/dictatetest --audio --live --ai   # + speech model, live streaming path, Apple AI
 .build/dictatetest --eval --audio --ai   # quality score on eval/*.tsv (add --verbose to see each miss)
 .build/dictatetest --eval --ai --eval-dir ~/MiniDictateClips   # score your own recordings: clip.wav + clip.txt
+#   add --user-vocab to use your Names & words list, --style polish to score Clean rewrite.
+#   "cleanup changed X% of heard words" shows how much formatting rewrote what the speech model heard.
 ```
 Results so far are in [`eval/BASELINE.md`](eval/BASELINE.md).
 

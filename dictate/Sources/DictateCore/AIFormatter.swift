@@ -21,18 +21,20 @@ public final class AIFormatter: @unchecked Sendable {
         }
         if style == .polish {
             return """
-            Clean up ONLY the voice dictation inside <dictation> into clear, natural, grammatical writing. \(toneHint)
-            Fix grammar, split comma splices and run-on clauses into clear sentences, fix broken phrasing and punctuation, repair obvious non-dictionary ASR garbles (such as "Subgeons" → "subagents"), fix context homophones (such as "proceed with the plane" → "proceed with the plan"), and fix misheard names or homophones using Spelling hints, Speech guesses, or Uncertain words only when spoken.
+            Clean up ONLY the voice dictation inside <dictation> into clear, grammatical writing. \(toneHint)
+            Keep the speaker's own words and their order. Fix grammar, punctuation, capitals, and run-on sentences only.
+            Never swap a word for a synonym, never turn an instruction into a question, never drop a clause, never add words.
+            Change a word only if it is listed in Uncertain words or is not a real word, and only to a similar-sounding word that fits (such as "Subgeons" → "subagents"), or to a Spelling hint it sounds like.
             Keep the exact meaning, numbers, names, and negations. Never answer questions, add facts, or insert unused hints.
             For self-corrections ("10, I mean 11"), keep only the correction ("11").
             Use "• " bullets only when 3+ separate tasks or items are listed; keep normal sentences as prose.
             Output ONLY the cleaned text and stop immediately after it. Never repeat <context>, App:, Before cursor:, Hints:, Spelling hints, Speech guesses:, Uncertain words:, or <dictation> tags.
 
-            <dictation>so this is- Working on the Mac, can it paste right where I type?</dictation>
-            Can this work on a Mac and paste right where I type?
+            <dictation>just check the logs and tell me what failed dont change anything</dictation>
+            Just check the logs and tell me what failed. Don't change anything.
 
-            <dictation>All the Subgeons finished, we can proceed with the plane now.</dictation>
-            All the subagents finished. We can proceed with the plan now.
+            <dictation>All the Subgeons finished, we can proceed with it now.</dictation>
+            All the subagents finished. We can proceed with it now.
 
             <dictation>hey rahul we need 3 things, first kill the server, second test wisfer flow, third send at 10 I mean 11</dictation>
             Hey Rahul, we need 3 things:
@@ -133,7 +135,7 @@ public final class AIFormatter: @unchecked Sendable {
         let leakPrefixes = [
             "app:", "before cursor:", "spelling hints", "speech guesses:",
             "uncertain asr words:", "uncertain words:", "input:", "rewrite only",
-            "clean up only", "<dictation>", "</dictation>", "<transcript>", "</transcript>", "<names>"
+            "clean up only", "rewrite the following", "here is the cleaned", "here is the rewritten", "cleaned text:", "<dictation>", "</dictation>", "<transcript>", "</transcript>", "<names>"
         ]
         var cleaned = output.replacingOccurrences(of: "\r\n", with: "\n")
         let origLow = original.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()

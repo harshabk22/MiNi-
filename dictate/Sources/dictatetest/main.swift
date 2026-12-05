@@ -260,14 +260,44 @@ expectTrue("accepts it's/an fix", Faithfulness.check(original: "its going to rai
 expectTrue("rejects two dropped words in a short text", !Faithfulness.check(original: "buy milk eggs bread and coffee today",
            formatted: "Buy milk and coffee today.").ok)
 
+expectTrue("⌃⌥⌘V is paste-as-heard; ⌃⌘V is not",
+           KeyPolicy.isPasteHeardShortcut(code: 9, flags: 0x40000 | 0x80000 | 0x100000)
+           && !KeyPolicy.isPasteHeardShortcut(code: 9, flags: 0x40000 | 0x100000)
+           && !KeyPolicy.isPasteLastShortcut(code: 9, flags: 0x40000 | 0x80000 | 0x100000))
+
 print("— polish & FactGuard —")
 expectTrue("polish triggers AI on 4+ word non-code sentences",
            Rules.needsAI("can this working Mac", tone: .neutral, style: .polish)
            && !Rules.needsAI("ok", tone: .neutral, style: .polish)
            && !Rules.needsAI("git status check branch", tone: .code, style: .polish))
-expectTrue("FactGuard allows clear rewriting",
-           FactGuard.check(original: "can this- Capable of working on a Mac, paste text in the bar where I type and confirm",
-                           rewritten: "Can this work on a Mac and paste text into the typing bar to confirm?").ok)
+expectTrue("FactGuard allows grammar and punctuation cleanup",
+           FactGuard.check(original: "can this working on a Mac, paste text in the bar where I type and confirm",
+                           rewritten: "Can this work on a Mac, paste text in the bar where I type, and confirm?").ok)
+// Real rewrites that changed what the user said (history, 2026-12-05): all must be rejected.
+for (said, rewrote) in [
+    ("Just check and give me the answer. Don't take an action.",
+     "Can you check and provide me with the answer? Do not take any action."),
+    ("I want you to be very clear with the latest things and the current trends as of accordingly and.",
+     "I want you to be clear about the latest developments and the current trends."),
+    ("Make sure no new file has been edited or created in the code basis of front and on-wagon.",
+     "Make sure no new file has been edited or created based on the front-end and the back-end."),
+    ("Review all of your missing pieces as a top professional would add, and as of according to the PDF designs of the features, design a PDF in that style and save it to the downloads.",
+     "Review all of your missing pieces as a top professional would. Design a PDF in that style and save it to the downloads, according to the PDF designs."),
+    ("Code basis of front end and back end of an application. I want you to just go with their read me files both and understand about them.",
+     "rewrite the following:\n• The basis of the front-end and back-end of an application.\n• I want you to read both the read me files and understand them."),
+    ("like I am telling something, it has been transcribing something else. Sometimes it's good and sometimes it feels like some trash",
+     "For example, I am describing something, and it has been transcribing something else. Sometimes it works well, and sometimes it feels like garbage."),
+] {
+    let d = FactGuard.wordDrift(original: said, rewritten: rewrote)
+    expectTrue("FactGuard rejects word-changing rewrite: \(rewrote.prefix(40))…", !FactGuard.check(original: said, rewritten: rewrote).ok,
+               "dropped=\(d.dropped) added=\(d.added) of \(d.originalCount)")
+}
+expectTrue("FactGuard allows sound-alike repair (basis -> base) and contraction expansion",
+           FactGuard.check(original: "Make sure you haven't made any changes to the current code basis or their folder structures.",
+                           rewritten: "Make sure you have not made any changes to the current code base or their folder structures.").ok)
+expectTrue("FactGuard allows dropping fillers and fixing agreement",
+           FactGuard.check(original: "so the new models has been listed down in the PDFs",
+                           rewritten: "The new models have been listed in the PDFs.").ok)
 expectTrue("FactGuard rejects flipped negation",
            !FactGuard.check(original: "send the email to Rahul", rewritten: "Don't send the email to Rahul.").ok)
 expectTrue("FactGuard rejects changed number",
@@ -1114,7 +1144,12 @@ if args.contains("--eval") {
     let evalDir = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().deletingLastPathComponent()
         .appendingPathComponent("eval")
     let useAI = args.contains("--ai")
-    let names = ["Rahul", "Priya", "Alex", "Mini"]
+    // --user-vocab: your own Names & words list (and its `wrong -> right` rules), as the app uses it.
+    // --style polish: the opt-in "Clean rewrite" mode instead of the default light cleanup.
+    let userRules = args.contains("--user-vocab") ? Vocabulary.loadRules() : nil
+    let names = userRules?.words ?? ["Rahul", "Priya", "Alex", "Mini"]
+    let reps = userRules?.replacements ?? []
+    let style: DictateCore.FormatStyle = args.contains("--style") && args.contains("polish") ? .polish : .literal
     var table = ["| set | cases | exact | word accuracy | layout match | AI | AI avg |", "|---|---|---|---|---|---|---|"]
     let verbose = args.contains("--verbose")
     func show(_ want: String, _ got: FormatResult) {
@@ -1131,20 +1166,22 @@ if args.contains("--eval") {
     table.append(fmt.row("format-cases\(useAI ? " (AI)" : "")"))
 
     func speechSet(_ label: String, _ items: [(audio: URL, spoken: String, want: String)]) async {
-        var s = Score(), speechWER = 0.0, release = 0
+        var s = Score(), speechWER = 0.0, release = 0, rewriteChange = 0.0
         for it in items {
-            if useAI { AIFormatter.shared.prepare(tone: .neutral) }   // as the app does: the model loads while you speak
+            if useAI { AIFormatter.shared.prepare(tone: .neutral, style: style, vocabulary: names) }   // as the app does
             guard let heard = try? await liveTranscribe(it.audio, vocab: names) else { continue }
             speechWER += Eval.wer(reference: it.spoken, hypothesis: heard.text)
             release += heard.releaseMs
-            let r = await DictateFormatter.format(heard.text, tone: .neutral, useAI: useAI, vocabulary: names)
+            let r = await DictateFormatter.format(heard.text, tone: .neutral, style: style, useAI: useAI, vocabulary: names,
+                                                  replacements: reps)
+            rewriteChange += heard.text.isEmpty ? 0 : min(1, Eval.wer(reference: heard.text, hypothesis: r.text))
             s.add(r, it.want)
             if verbose { print("   heard: \(heard.text)") }
             show(it.want, r)
         }
         table.append(s.row(label))
         if s.n > 0 {
-            table.append("| ↳ speech WER \(String(format: "%.1f%%", speechWER * 100 / Double(s.n))) · key-release → text \(release / s.n) ms | | | | | | |")
+            table.append("| ↳ speech WER \(String(format: "%.1f%%", speechWER * 100 / Double(s.n))) · cleanup changed \(String(format: "%.1f%%", rewriteChange * 100 / Double(s.n))) of heard words · key-release → text \(release / s.n) ms | | | | | | |")
         }
     }
 

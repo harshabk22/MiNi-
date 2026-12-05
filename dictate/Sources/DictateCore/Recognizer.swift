@@ -215,6 +215,8 @@ public final class LiveSession: @unchecked Sendable {
 
     fileprivate func attachModel(vocab: [String], partial: (@Sendable (String) -> Void)?) async throws {
         let (module, texts) = await SpeechEngine.liveModule()
+        // SpeechDetector stays: without it, word accuracy on real recordings was the same (within run-to-run noise)
+        // but sentence punctuation got clearly worse (eval/BASELINE.md, 2026-12-06).
         let detector = SpeechDetector(detectionOptions: .init(sensitivityLevel: .medium), reportResults: false)
         let modules: [any SpeechModule] = [module, detector]
         let analyzer = SpeechAnalyzer(modules: modules, options: SpeechEngine.analyzerOptions())
@@ -276,9 +278,13 @@ public final class LiveSession: @unchecked Sendable {
             _clip = opened
             _clipURL = opened == nil ? nil : url
         }
-        // keep the newest 50 recordings
-        let files = ((try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [])
-            .filter { $0.pathExtension == "caf" }.sorted { $0.lastPathComponent > $1.lastPathComponent }
+        // keep the newest 50 unlabeled recordings. A clip with a <clip>.txt (what you actually said) is part of your
+        // test set and is never deleted here.
+        let fm = FileManager.default
+        let files = ((try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? [])
+            .filter { $0.pathExtension == "caf" }
+            .filter { !fm.fileExists(atPath: $0.deletingPathExtension().appendingPathExtension("txt").path) }
+            .sorted { $0.lastPathComponent > $1.lastPathComponent }
         for old in files.dropFirst(50) {
             let base = old.deletingPathExtension()
             for ext in ["caf", "heard.txt", "txt"] { try? FileManager.default.removeItem(at: base.appendingPathExtension(ext)) }

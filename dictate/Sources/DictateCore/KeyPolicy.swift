@@ -45,6 +45,14 @@ public enum KeyPolicy {
         return (flags & modMask) == wanted
     }
 
+    /// Global ⌃⌥⌘V shortcut ("Paste Last Dictation As Heard": the raw transcript, no cleanup or rewrite).
+    public static func isPasteHeardShortcut(code: Int64, flags: UInt64) -> Bool {
+        guard code == 9 else { return false }    // kVK_ANSI_V
+        let modMask: UInt64 = 0x20000 | 0x40000 | 0x80000 | 0x100000   // Shift | Control | Option | Command
+        let wanted: UInt64 = 0x40000 | 0x80000 | 0x100000              // Control + Option + Command
+        return (flags & modMask) == wanted
+    }
+
     /// Tag stamped onto synthetic CGEvent paste/typing events so Mini Dictate's own tap never treats them as user keys.
     public static let syntheticEventTag: Int64 = 0x4D44_4943
 }
