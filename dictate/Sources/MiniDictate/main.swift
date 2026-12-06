@@ -709,7 +709,7 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                 hud.showText(last.text, title: "No text box selected")
                 return
             }
-            let outcome = await Paster.paste(last.text, into: app, focusEditable: focus.editable)
+            let outcome = await Paster.paste(last.text, into: app, focusEditable: focus.editable, focusInfo: focus)
             switch outcome {
             case .verified, .typed: hud.showPasted(text: last.text); play("Pop")
             case .sent:
@@ -802,7 +802,7 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         } else {
             // Confirmed text box, OR an app that doesn't report its text boxes (WhatsApp, browsers, Electron…):
             // paste where the cursor is, and offer Copy for a moment in case that app ignored it.
-            let outcome = await Paster.paste(result.text, into: app, focusEditable: focus.editable)
+            let outcome = await Paster.paste(result.text, into: app, focusEditable: focus.editable, focusInfo: focus)
             pasteOutcome = "\(outcome)"
             switch outcome {
             case .verified, .typed: pasted = true; hud.showPasted(text: result.text); play("Pop")

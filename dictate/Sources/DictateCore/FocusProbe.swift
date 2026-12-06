@@ -16,7 +16,7 @@ public struct CursorContext: Equatable, Sendable {
 
 /// Is there a text cursor (an editable text field) in the app right now? Uses the Accessibility API, read-only.
 public enum FocusProbe {
-    public struct Info: Sendable {
+    public struct Info: Sendable, Equatable {
         public let editable: Bool     // a text field / text area / editable web or chat box has focus (confirmed)
         public let secure: Bool       // a password field
         public let role: String
@@ -24,6 +24,12 @@ public enum FocusProbe {
         /// browsers, Electron apps — don't report their text boxes at all ("none" / "AXWebArea"), so an
         /// UNKNOWN focus is NOT treated as "no text box": we paste there (many chat and web text boxes report no role).
         public var knownNonText: Bool { FocusProbe.nonTextRoles.contains(role) }
+
+        public init(editable: Bool, secure: Bool, role: String) {
+            self.editable = editable
+            self.secure = secure
+            self.role = role
+        }
     }
 
     static let nonTextRoles: Set<String> = ["AXButton", "AXImage", "AXMenu", "AXMenuItem", "AXMenuBar", "AXMenuBarItem",

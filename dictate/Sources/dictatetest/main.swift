@@ -483,6 +483,33 @@ expectTrue("⌃⌘V matches paste-last shortcut only with Control+Command",
            KeyPolicy.isPasteLastShortcut(code: 9, flags: 0x140000)
            && !KeyPolicy.isPasteLastShortcut(code: 9, flags: 0x100000)
            && !KeyPolicy.isPasteLastShortcut(code: 0, flags: 0x140000))
+do {
+    var probeCalls = 0
+    let pre = FocusProbe.Info(editable: true, secure: false, role: "AXTextArea")
+    let reused = Paster.resolveFocus(preprobed: pre, activatedApp: false) {
+        probeCalls += 1
+        return FocusProbe.Info(editable: false, secure: false, role: "none")
+    }
+    let reprobedAfterActivate = Paster.resolveFocus(preprobed: pre, activatedApp: true) {
+        probeCalls += 1
+        return FocusProbe.Info(editable: true, secure: true, role: "AXTextField")
+    }
+    expectTrue("Step 5b: Paster.resolveFocus reuses preprobed focus without re-probing and re-probes on app activation",
+               probeCalls == 1 && reused == pre && reprobedAfterActivate.secure)
+    let sched = Paster.verifyScheduleMs
+    expectTrue("Step 5c: Paster verify schedule uses adaptive backoff covering 450 ms with fewer polls and preserves 300 ms late check",
+               sched.starts(with: [10, 15, 25, 40, 60])
+               && sched.reduce(0, +) == 450
+               && sched.count < 15
+               && Paster.lateRecheckMs == 300)
+    expectTrue("Step 5a: shouldSkipDrainOnRelease skips drain on zero frames, digital silence, or explicit no-speech stream while preserving speech/backlog",
+               LiveSession.shouldSkipDrainOnRelease(frames: 0, detectorReported: false, speechDetected: false, hasNonZeroSignal: false, streamedWhileAttached: false)
+               && LiveSession.shouldSkipDrainOnRelease(frames: 1600, detectorReported: false, speechDetected: false, hasNonZeroSignal: false, streamedWhileAttached: true)
+               && LiveSession.shouldSkipDrainOnRelease(frames: 1600, detectorReported: true, speechDetected: false, hasNonZeroSignal: true, streamedWhileAttached: true)
+               && !LiveSession.shouldSkipDrainOnRelease(frames: 1600, detectorReported: false, speechDetected: false, hasNonZeroSignal: true, streamedWhileAttached: false)
+               && !LiveSession.shouldSkipDrainOnRelease(frames: 1600, detectorReported: true, speechDetected: true, hasNonZeroSignal: true, streamedWhileAttached: true)
+               && !LiveSession.shouldSkipDrainOnRelease(frames: 1600, detectorReported: true, speechDetected: false, hasNonZeroSignal: true, streamedWhileAttached: false))
+}
 let tmpHist = FileManager.default.temporaryDirectory.appendingPathComponent("mini-dictate-hist-test.json")
 try? FileManager.default.removeItem(at: tmpHist)
 let store = HistoryStore(url: tmpHist, maxItems: 30, maxAgeDays: 7)
@@ -1402,6 +1429,16 @@ if args.contains("--live") {
     try rec.begin(vocab: [], useMicrophone: false)
     _ = await rec.stop()
     expectTrue("quick release leaves nothing running", !rec.isRunning)
+    // Pure digital silence streamed while attached must finish empty immediately instead of draining.
+    try await rec.start(vocab: [], useMicrophone: false)
+    let silFmt = AVAudioFormat(standardFormatWithSampleRate: 44100, channels: 1)!
+    for _ in 0..<5 {
+        let silBuf = AVAudioPCMBuffer(pcmFormat: silFmt, frameCapacity: 4410)!
+        silBuf.frameLength = 4410
+        rec.feed(silBuf)
+    }
+    let silText = await rec.stop()
+    expectTrue("Step 5a: silent live stream finishes empty without hanging", silText.isEmpty && !rec.isRunning)
     try rec.begin(vocab: [], useMicrophone: false)
     await rec.cancel()
     expectTrue("cancel right after start leaves nothing running", !rec.isRunning)

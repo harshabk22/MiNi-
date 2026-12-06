@@ -133,14 +133,29 @@ public enum Paster {
         return true
     }
 
+    /// Adaptive paste-verification backoff (ms): catches fast AppKit pastes at 10 ms while polling slow apps fewer times across 450 ms.
+    public static let verifyScheduleMs: [UInt64] = [10, 15, 25, 40, 60, 80, 100, 120]
+    /// Extra settle window before falling back to Unicode typing so slow apps do not double-insert.
+    public static let lateRecheckMs: UInt64 = 300
+
+    /// Reuse the caller's FocusProbe result unless app activation may have shifted keyboard focus.
+    public static func resolveFocus(preprobed: FocusProbe.Info?,
+                                    activatedApp: Bool,
+                                    probe: () -> FocusProbe.Info) -> FocusProbe.Info {
+        if let preprobed, !activatedApp { return preprobed }
+        return probe()
+    }
+
     @MainActor
-    public static func paste(_ text: String, into app: NSRunningApplication?, focusEditable: Bool = false) async -> Outcome {
+    public static func paste(_ text: String, into app: NSRunningApplication?, focusEditable: Bool = false, focusInfo: FocusProbe.Info? = nil) async -> Outcome {
         if isSecureInputActive { return .secure }
         guard AXIsProcessTrusted() else { return .noPermission }
 
         // 1. The target app must really be in front before ⌘V, or the keystroke goes elsewhere.
+        var activatedApp = false
         if let app, NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier {
             app.activate()
+            activatedApp = true
             var waited = 0
             while NSWorkspace.shared.frontmostApplication?.processIdentifier != app.processIdentifier, waited < 800 {
                 try? await Task.sleep(nanoseconds: 20_000_000); waited += 20
@@ -149,7 +164,9 @@ public enum Paster {
             try? await Task.sleep(nanoseconds: 80_000_000)      // let it restore keyboard focus to its text box
         }
         if isSecureInputActive { return .secure }
-        let focus = FocusProbe.focused(in: app)
+        let focus = resolveFocus(preprobed: focusInfo, activatedApp: activatedApp) {
+            FocusProbe.focused(in: app)
+        }
         if isSecureInputActive || focus.secure { return .secure }
         let before = FocusProbe.focusedValue(in: app)
 
@@ -194,8 +211,8 @@ public enum Paster {
         let needle = String(text.prefix(40)).trimmingCharacters(in: .whitespacesAndNewlines)
         if before != nil {
             var latest: String?
-            for _ in 0..<15 {
-                try? await Task.sleep(nanoseconds: 30_000_000)
+            for delayMs in verifyScheduleMs {
+                try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
                 latest = FocusProbe.focusedValue(in: app)
                 if let now = latest, now != before,
                    (needle.isEmpty || now.contains(needle)) { outcome = .verified; break }
@@ -205,10 +222,10 @@ public enum Paster {
                                       role: focus.role,
                                       before: before,
                                       after: latest,
-                                      focusEditable: focusEditable,
+                                      focusEditable: focusEditable || focus.editable,
                                       textCount: text.count) {
                 // A slow app may still apply the ⌘V: look once more before typing, or the text lands twice.
-                try? await Task.sleep(nanoseconds: 300_000_000)
+                try? await Task.sleep(nanoseconds: lateRecheckMs * 1_000_000)
                 if let late = FocusProbe.focusedValue(in: app), late != before {
                     if needle.isEmpty || late.contains(needle) { outcome = .verified }
                 } else {

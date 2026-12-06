@@ -95,3 +95,31 @@ frozen copy of 32 labelled clips (8 of the 40 were deleted by the old app's clip
 | new + Clean rewrite (guarded) | 89.4% | 6% | 69% | 4.7% | 11.2% |
 
 Old-app numbers come from 5a6c4b3 with only its eval harness patched to use those settings.
+
+### Performance & Accuracy Experiments (`dictate-perf`, 2026-12-06)
+
+#### `--bench` Microbenchmarks (`macOS 27.2.1 — Version 27.2.1 (Build 26B131)`)
+
+| operation | samples | Step 1 before (p50 / p95) | Step 2 regex cache (p50 / p95) | Step 4 meeting speed (p50 / p95) | Step 5 final (p50 / p95) |
+|---|---|---|---|---|---|
+| `Rules.apply` | 350 | 0.400 ms / 0.806 ms | **0.132 ms / 0.513 ms** | 0.132 ms / 0.509 ms | **0.133 ms / 0.512 ms** |
+| `DictateFormatter.format (rules)` | 350 | 1.009 ms / 2.324 ms | **0.678 ms / 2.005 ms** | 0.678 ms / 2.019 ms | **0.719 ms / 2.121 ms** |
+| `SpeakerClusterer.attributeRemoteTurns (300t)` | 5 | 1797.4 ms / 1801.6 ms | 1813.8 ms / 1825.6 ms | **572.3 ms / 574.1 ms** | **572.0 ms / 575.1 ms** |
+| `SpeakerClusterer.attributeRemoteTurns (600t)` | 3 | 10656.6 ms / 10873.7 ms | 10583.1 ms / 10592.9 ms | **1177.7 ms / 1195.0 ms** | **1177.9 ms / 1179.4 ms** |
+| `AIFormatter (cold / un-prewarmed)` | 3 | 508.6 ms / 2042.5 ms | 508.1 ms / 1008.3 ms | 537.3 ms / 1455.4 ms | 531.8 ms / 1098.2 ms |
+| `AIFormatter (warm)` | 5 | 464.5 ms / 497.5 ms | 465.9 ms / 492.2 ms | 466.7 ms / 510.4 ms | 464.8 ms / 496.7 ms |
+
+- Step 1–5 real-time synthetic streaming finalize latency (`dictatetest --audio --live --ai`): `76 ms` (Step 4) → `62 ms` (Step 5) from key-release chunk end to final formatted text. `MiniDictate` now also logs `finalize Yms · release→text Zms` (counts and ms only) per press in `finishRecording()`.
+
+#### Clip A/B Experiments (`--eval --eval-dir ~/Library/Application Support/MiniDictate/clips --user-vocab`, 32 clips)
+
+| experiment | exact | word accuracy | layout match | speech WER | cleanup changed | key-release → text | decision |
+|---|---|---|---|---|---|---|---|
+| Baseline (`SpeechTranscriber`, rules only) | 47% | **96.5%** | **94%** | 4.7% | 2.8% | 169 ms | **kept (default)** |
+| Step 2a probe: forwarding `lowConfidence` to `NameFixer.apply` | 47% | 96.2% | 94% | 4.7% | – | – | **reverted** (fused `"front and"` → `"frontend"`) |
+| Step 2a: `lowConfidence` + N-best `resolveAlternatives` | 47% | 96.0% | 94% | 4.7% | 3.3% | – | **reverted** (`0` wins on clips; fused `"of front and"` → `"frontend"`) |
+| Step 3: `DictationTranscriber` (`en-US`, no custom LM) | 0% | 91.2% | 69% | 8.9% | 0.5% | 142 ms | **kept `SpeechTranscriber` default** |
+| Step 3: `DictationTranscriber` (`en-US`, `+ custom LM`) | 0% | 91.2% | 69% | 8.9% | – | 139 ms | **kept `SpeechTranscriber` default** (`dictation-lm` stays opt-in) |
+| **Step 5 final default** (`SpeechTranscriber`, Steps 1–5) | **47%** | **96.5%** | **94%** | **4.7%** | **2.8%** | **168 ms** | **kept** |
+
+- **Step 5a note on `SpeechDetector` (macOS 27.2.1 build `26B131`):** `SpeechDetector(reportResults: true).results` yields zero events even on multi-second clear speech while paired with `SpeechTranscriber` or `DictationTranscriber`. `LiveSession.shouldSkipDrainOnRelease` therefore cancels immediately on `frames == 0`, pure digital silence (`!hasNonZeroSignal`), or explicit `detectorReported && !speechDetected && streamedWhileAttached` — never canceling real speech when `detector.results` stays empty.

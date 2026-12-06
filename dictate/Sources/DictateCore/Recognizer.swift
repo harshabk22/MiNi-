@@ -265,6 +265,11 @@ public final class LiveSession: @unchecked Sendable {
     private var closed = false
     private var backlog: [AVAudioPCMBuffer] = []        // audio heard before the speech model was ready
     private var analyzer: SpeechAnalyzer?
+    private var detectorTask: Task<Void, Never>?
+    private var detectorReported = false
+    private var detectorSpeechDetected = false
+    private var hasNonZeroSignal = false
+    private var streamedWhileAttached = false
     private var results: Task<(text: String, alternatives: [String], lowConfidence: [String]), Error>?
     fileprivate var setup: Task<Void, Error>?
 
@@ -272,7 +277,7 @@ public final class LiveSession: @unchecked Sendable {
         let (module, texts) = await SpeechEngine.liveModule()
         // SpeechDetector stays: without it, word accuracy on real recordings was the same (within run-to-run noise)
         // but sentence punctuation got clearly worse (eval/BASELINE.md, 2026-12-06).
-        let detector = SpeechDetector(detectionOptions: .init(sensitivityLevel: .medium), reportResults: false)
+        let detector = SpeechDetector(detectionOptions: .init(sensitivityLevel: .medium), reportResults: true)
         let modules: [any SpeechModule] = [module, detector]
         let analyzer = SpeechAnalyzer(modules: modules, options: SpeechEngine.analyzerOptions())
         try await analyzer.setContext(SpeechEngine.context(vocab))
@@ -281,6 +286,17 @@ public final class LiveSession: @unchecked Sendable {
         }
         try await analyzer.prepareToAnalyze(in: format)
         let (stream, continuation) = AsyncStream<AnalyzerInput>.makeStream()
+        detectorTask = Task { [weak self] in
+            do {
+                for try await r in detector.results {
+                    guard let self else { break }
+                    self.lock.withLock {
+                        self.detectorReported = true
+                        if r.speechDetected { self.detectorSpeechDetected = true }
+                    }
+                }
+            } catch {}
+        }
         results = Task {
             var s = ""
             var alts: [String] = []
@@ -361,16 +377,55 @@ public final class LiveSession: @unchecked Sendable {
     public var framesReceived: Int { lock.withLock { frames } }
     private var frames = 0
 
+    /// Skip waiting to drain SpeechAnalyzer at key release when no audio arrived, all audio was digital silence, or
+    /// SpeechDetector actively examined streamed audio and never detected speech.
+    /// Note: on macOS 27.2.1 SpeechDetector.results can stay empty even on speech, so require `detectorReported`
+    /// alongside `streamedWhileAttached` before trusting `!speechDetected`.
+    public static func shouldSkipDrainOnRelease(frames: Int,
+                                                detectorReported: Bool,
+                                                speechDetected: Bool,
+                                                hasNonZeroSignal: Bool,
+                                                streamedWhileAttached: Bool) -> Bool {
+        if frames == 0 || !hasNonZeroSignal { return true }
+        return detectorReported && !speechDetected && streamedWhileAttached
+    }
+
+    private static func bufferHasSignal(_ b: AVAudioPCMBuffer) -> Bool {
+        let n = Int(b.frameLength), channels = Int(b.format.channelCount)
+        guard n > 0, channels > 0 else { return false }
+        if let ch = b.floatChannelData {
+            for c in 0..<channels {
+                let p = ch[c]
+                for i in 0..<n where p[i] != 0 { return true }
+            }
+        } else if let ch = b.int16ChannelData {
+            for c in 0..<channels {
+                let p = ch[c]
+                for i in 0..<n where p[i] != 0 { return true }
+            }
+        } else if let ch = b.int32ChannelData {
+            for c in 0..<channels {
+                let p = ch[c]
+                for i in 0..<n where p[i] != 0 { return true }
+            }
+        }
+        return false
+    }
+
     /// Audio in. Kept in the backlog until the speech model is ready.
     public func feed(_ buffer: AVAudioPCMBuffer) {
         clipLock.withLock { if let c = _clip { try? c.write(from: buffer) } }
+        let shouldScan = lock.withLock { !closed && !hasNonZeroSignal }
+        let nonZero = shouldScan && Self.bufferHasSignal(buffer)
         lock.withLock {
             frames += Int(buffer.frameLength)
+            if nonZero { hasNonZeroSignal = true }
             guard !closed else { return }
             guard let continuation else {
                 if let copy = Self.copy(buffer) { backlog.append(copy) }   // the mic reuses its buffers
                 return
             }
+            streamedWhileAttached = true
             for input in convertInputsLocked(buffer) { continuation.yield(input) }
         }
     }
@@ -507,23 +562,40 @@ public final class LiveSession: @unchecked Sendable {
 
     /// Final transcript plus N-best alternatives and low-confidence words (waits for a model that is still loading, so quick presses keep audio).
     public func finishWithMetadata() async -> (text: String, alternatives: [String], lowConfidence: [String]) {
+        if framesReceived == 0 {
+            await cancel()
+            return ("", [], [])
+        }
         guard (try? await setup?.value) != nil else {
             lock.withLock { closed = true; backlog = [] }
+            detectorTask?.cancel()
             results?.cancel()
             finishClip(heard: "")
             return ("", [], [])
         }
-        let cont = lock.withLock { () -> AsyncStream<AnalyzerInput>.Continuation? in
+        let state = lock.withLock { () -> (cont: AsyncStream<AnalyzerInput>.Continuation?, detectorReported: Bool, speechDetected: Bool, hasNonZeroSignal: Bool, streamedWhileAttached: Bool) in
             closed = true
             let c = self.continuation
             if let c {
                 for input in flushInputsLocked() { c.yield(input) }
             }
             self.continuation = nil
-            return c
+            return (c, self.detectorReported, self.detectorSpeechDetected, self.hasNonZeroSignal, self.streamedWhileAttached)
         }
-        cont?.finish()
+        state.cont?.finish()
+        if Self.shouldSkipDrainOnRelease(frames: framesReceived,
+                                         detectorReported: state.detectorReported,
+                                         speechDetected: state.speechDetected,
+                                         hasNonZeroSignal: state.hasNonZeroSignal,
+                                         streamedWhileAttached: state.streamedWhileAttached) {
+            await analyzer?.cancelAndFinishNow()
+            detectorTask?.cancel()
+            results?.cancel()
+            finishClip(heard: "")
+            return ("", [], [])
+        }
         try? await analyzer?.finalizeAndFinishThroughEndOfInput()
+        _ = await detectorTask?.value
         let res = (try? await results?.value) ?? (text: "", alternatives: [], lowConfidence: [])
         let text = res.text.trimmingCharacters(in: .whitespacesAndNewlines)
         finishClip(heard: text)
@@ -568,6 +640,7 @@ public final class LiveSession: @unchecked Sendable {
         }
         lateCont?.finish()
         await analyzer?.cancelAndFinishNow()
+        detectorTask?.cancel()
         results?.cancel()
     }
 }
