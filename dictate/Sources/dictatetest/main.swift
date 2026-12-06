@@ -21,6 +21,11 @@ expectTrue("WER one substitution in three", abs(Eval.wer(reference: "send the re
 expect("eval words numberized", Eval.words("Twenty five apples, please!").joined(separator: " "), "25 apples please")
 let lay = Eval.layout("Intro:\n1. A\n2. B\n\nDone.")
 expectTrue("layout counts sentences + items", lay.sentences == 4 && lay.items == 2, "\(lay)")
+expectTrue("Eval.percentile handles empty, median, and p95",
+           Eval.percentile([], 0.5) == 0
+           && Eval.percentile([42.0], 0.95) == 42.0
+           && Eval.percentile([10, 20, 30, 40, 50], 0.5) == 30.0
+           && Eval.percentile([10, 20, 30, 40, 50], 0.95) == 50.0)
 
 print("— recognizer joins —")
 expect("join adds a space between sentences", SpeechEngine.join("See you next week.", "Next time"), "See you next week. Next time")
@@ -394,6 +399,10 @@ expect("short empty press", Delivery.emptyNote(heldSeconds: 0.6, key: "Fn"), "Ho
 expect("long empty press", Delivery.emptyNote(heldSeconds: 2.5, key: "Fn"), "Didn't catch that")
 expect("unconfirmed paste title", Delivery.unconfirmedTitle(app: "WhatsApp"),
        "WhatsApp didn't confirm the paste — it's on your clipboard: press ⌘V")
+let stoppedLine = Delivery.stoppedLog(wordCount: 12, finalizeMs: 84, releaseToTranscriptMs: 86)
+expect("stoppedLog records counts and ms without words",
+       stoppedLine,
+       "stopped: heard 12 words · finalize 84 ms · release-to-transcript 86 ms")
 print("— focus repair —")
 expectTrue("message box counts as a text box", FocusProbe.isTextBox(role: "AXTextArea", subrole: "", valueSettable: true))
 expectTrue("search fields, password fields and groups don't", !FocusProbe.isTextBox(role: "AXSearchField", subrole: "", valueSettable: true)
@@ -1282,6 +1291,123 @@ if args.contains("--mic") {
     setRate(original); await press("after it switches back to \(Int(original)) Hz")
     setRate(original)
     expectTrue("microphone rate restored to \(Int(original)) Hz", rate() == original)
+}
+
+if args.contains("--bench") {
+    /// Print p50/p95 millisecond latencies for synchronous or async benchmarks cleanly.
+    func printBenchRow(_ label: String, samples: [Double], precision: Int = 2) {
+        let p50 = Eval.percentile(samples, 0.50)
+        let p95 = Eval.percentile(samples, 0.95)
+        let fmt = "%.\(precision)f"
+        print("| \(label) | \(samples.count) | \(String(format: fmt, p50)) ms | \(String(format: fmt, p95)) ms |")
+    }
+
+    /// Generate synthetic multi-speaker 16 kHz audio and timed segments for diarization benchmarks.
+    func makeSyntheticMeeting(turns: Int) -> ([TimedSegment], [Float]) {
+        let turnSec = 2.0
+        let gapSec = 0.5
+        let strideSec = turnSec + gapSec
+        let totalSamples = Int(Double(turns) * strideSec * 16_000.0)
+        var samples = [Float](repeating: 0, count: totalSamples)
+        var segs: [TimedSegment] = []
+        segs.reserveCapacity(turns)
+        // Four alternating harmonic profiles simulate 4 distinct remote voices reliably.
+        let baseFreqs: [Float] = [110, 165, 220, 290]
+        for idx in 0..<turns {
+            let start = Double(idx) * strideSec + 0.1
+            let end = start + turnSec
+            let s0 = Int(start * 16_000.0)
+            let s1 = min(totalSamples, Int(end * 16_000.0))
+            let f0 = baseFreqs[idx % baseFreqs.count]
+            for s in s0..<s1 {
+                let t = Float(s) / 16_000.0
+                let env = sinf(Float(s - s0) / Float(max(1, s1 - s0)) * .pi)
+                samples[s] = (sinf(2 * .pi * f0 * t) * 0.5 + sinf(2 * .pi * (f0 * 2.1) * t) * 0.25) * 0.3 * env
+            }
+            segs.append(TimedSegment(start: start, end: end, text: "Update point number \(idx + 1) looks good.", speaker: ""))
+        }
+        return (segs, samples)
+    }
+
+    let osVer = ProcessInfo.processInfo.operatingSystemVersion
+    print("— benchmarks (macOS \(osVer.majorVersion).\(osVer.minorVersion).\(osVer.patchVersion) — \(ProcessInfo.processInfo.operatingSystemVersionString)) —")
+    print("| operation | samples | p50 | p95 |")
+    print("|---|---|---|---|")
+
+    let evalDir = URL(fileURLWithPath: CommandLine.arguments[0]).deletingLastPathComponent().deletingLastPathComponent()
+        .appendingPathComponent("eval")
+    let loadedInputs = Eval.loadCases(evalDir.appendingPathComponent("format-cases.tsv")).compactMap { $0.first }
+    let formatInputs = loadedInputs.isEmpty
+        ? ["can you check and let me know", "um sorry no actually ten am", "first check the logs second restart the worker"]
+        : loadedInputs
+    let benchVocab = ["Rahul", "Priya", "Alex", "Mini", "Kubernetes", "Antigravity"]
+    let benchReps = [Vocabulary.Replacement(wrong: "Kubernits", right: "Kubernetes")]
+
+    _ = Rules.apply(formatInputs[0], tone: .neutral, replacements: benchReps, snippets: [])
+    var rulesMs: [Double] = []
+    rulesMs.reserveCapacity(formatInputs.count * 10)
+    for _ in 0..<10 {
+        for raw in formatInputs {
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            _ = Rules.apply(raw, tone: .neutral, replacements: benchReps, snippets: [])
+            rulesMs.append(Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0)
+        }
+    }
+    printBenchRow("Rules.apply", samples: rulesMs, precision: 3)
+
+    _ = await DictateFormatter.format(formatInputs[0], tone: .neutral, style: .literal, useAI: false,
+                                      vocabulary: benchVocab, replacements: benchReps)
+    var fmtRulesMs: [Double] = []
+    fmtRulesMs.reserveCapacity(formatInputs.count * 10)
+    for _ in 0..<10 {
+        for raw in formatInputs {
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            _ = await DictateFormatter.format(raw, tone: .neutral, style: .literal, useAI: false,
+                                              vocabulary: benchVocab, replacements: benchReps, lowConfidence: ["Kubernits"])
+            fmtRulesMs.append(Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0)
+        }
+    }
+    printBenchRow("DictateFormatter.format (rules)", samples: fmtRulesMs, precision: 3)
+
+    for (turnCount, runs) in [(300, 5), (600, 3)] {
+        let (segs, samples) = makeSyntheticMeeting(turns: turnCount)
+        var clusterMs: [Double] = []
+        clusterMs.reserveCapacity(runs)
+        for _ in 0..<runs {
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            _ = SpeakerClusterer.attributeRemoteTurns(segments: segs, samples: samples, hints: [], savedProfiles: [])
+            clusterMs.append(Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0)
+        }
+        printBenchRow("SpeakerClusterer.attributeRemoteTurns (\(turnCount)t)", samples: clusterMs, precision: 1)
+    }
+
+    if AIFormatter.shared.isAvailable {
+        let aiPrompts = [
+            "groceries we need milk eggs bread and coffee for the week",
+            "please check the deployment status on Kubernetes and tell Rahul",
+            "first review the pull request second run the suite third ship it",
+        ]
+        var coldMs: [Double] = []
+        for i in 0..<3 {
+            AIFormatter.shared.invalidatePrepared()
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            _ = await AIFormatter.shared.format(aiPrompts[i % aiPrompts.count], tone: .neutral, style: .polish, vocabulary: benchVocab)
+            coldMs.append(Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0)
+        }
+        printBenchRow("AIFormatter (cold / un-prewarmed)", samples: coldMs, precision: 1)
+
+        // Warm once, then time prepared/resident calls.
+        _ = await AIFormatter.shared.format(aiPrompts[0], tone: .neutral, style: .polish, vocabulary: benchVocab)
+        var warmMs: [Double] = []
+        for i in 0..<5 {
+            let t0 = DispatchTime.now().uptimeNanoseconds
+            _ = await AIFormatter.shared.format(aiPrompts[i % aiPrompts.count], tone: .neutral, style: .polish, vocabulary: benchVocab)
+            warmMs.append(Double(DispatchTime.now().uptimeNanoseconds - t0) / 1_000_000.0)
+        }
+        printBenchRow("AIFormatter (warm)", samples: warmMs, precision: 1)
+    } else {
+        print("| AIFormatter (cold / warm) | unavailable | – | – |")
+    }
 }
 
 print(failures == 0 ? "\nALL PASSED" : "\n\(failures) FAILED")

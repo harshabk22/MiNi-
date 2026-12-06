@@ -360,4 +360,13 @@ public enum Eval {
             return cols.count >= columns ? cols : nil
         }
     }
+
+    /// Nearest-rank quantile `q` (in 0...1) over `values`, returning 0 when empty.
+    public static func percentile(_ values: [Double], _ q: Double) -> Double {
+        guard !values.isEmpty else { return 0 }
+        let sorted = values.sorted()
+        let clamped = max(0.0, min(1.0, q))
+        let rank = max(1, Int(ceil(clamped * Double(sorted.count))))
+        return sorted[min(sorted.count - 1, rank - 1)]
+    }
 }

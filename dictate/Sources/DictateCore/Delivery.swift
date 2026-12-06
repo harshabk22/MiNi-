@@ -11,4 +11,9 @@ public enum Delivery {
     public static func unconfirmedTitle(app: String) -> String {
         "\(app) didn't confirm the paste — it's on your clipboard: press ⌘V"
     }
+
+    /// Privacy-safe recognizer stop summary containing only word counts and millisecond timings.
+    public static func stoppedLog(wordCount: Int, finalizeMs: Int, releaseToTranscriptMs: Int) -> String {
+        "stopped: heard \(wordCount) words · finalize \(finalizeMs) ms · release-to-transcript \(releaseToTranscriptMs) ms"
+    }
 }

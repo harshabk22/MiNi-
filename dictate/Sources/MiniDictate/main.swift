@@ -725,11 +725,17 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         let ai = useAI, style = formatStyle, vocab = self.vocab
         let reps = self.replacements, snips = self.snippets
         micOpen = false
+        let releaseStartedAt = Date()
         let session = recognizer.detach()          // stops the mic now; the next press gets a fresh session
         Task {
+            let finalizeStart = Date()
             let heardRes = await session?.finishWithMetadata() ?? (text: "", alternatives: [], lowConfidence: [])
+            let finalizeMs = Int(Date().timeIntervalSince(finalizeStart) * 1000)
+            let releaseToTranscriptMs = Int(Date().timeIntervalSince(releaseStartedAt) * 1000)
             let raw = heardRes.text
-            diag("stopped: heard \(raw.split(separator: " ").count) words")      // count only
+            diag(Delivery.stoppedLog(wordCount: raw.split(separator: " ").count,
+                                     finalizeMs: finalizeMs,
+                                     releaseToTranscriptMs: releaseToTranscriptMs))      // counts and ms only, never words
             guard !raw.isEmpty else {
                 AIFormatter.shared.invalidatePrepared()
                 let held = Date().timeIntervalSince(runStartedAt)
