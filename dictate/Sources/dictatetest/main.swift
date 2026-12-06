@@ -392,8 +392,8 @@ let beforeCursorLine = builtPolishPrompt.prefix
 let beforeCursorPayload = String(beforeCursorLine.dropFirst("Before cursor: ".count))
 expectTrue("buildPrompt wraps speech inside <dictation> after capped Before cursor metadata",
            !builtPolishPrompt.prefix.contains("Input: ")
-           && builtPolishPrompt.prefix.hasSuffix("Rewrite ONLY the speech inside <dictation>:\n<dictation>\n")
-           && builtPolishPrompt.full == builtPolishPrompt.prefix + "hello world\n</dictation>"
+           && builtPolishPrompt.prefix.hasSuffix("Rewrite ONLY the speech inside <dictation>:\n")
+           && builtPolishPrompt.full == builtPolishPrompt.prefix + "<dictation>\nhello world\n</dictation>"
            && !beforeCursorLine.isEmpty && beforeCursorPayload.count <= 100)
 expect("stripPromptLeak removes echoed metadata headers cleanly",
        AIFormatter.stripPromptLeak("App: Antigravity — Chat\nBefore cursor: let's check\n\nHello.", original: "hello"),
@@ -557,17 +557,28 @@ print("— Step 2b: regex precompilation —")
 expectTrue("Step 2b: repeated Rules.apply calls stay deterministic with cached regexes",
            Rules.apply("um i think the the server is ready", tone: .neutral) == "I think the server is ready"
            && Rules.apply("um i think the the server is ready", tone: .neutral) == "I think the server is ready")
+let prewarmedPrefixPrompt = AIFormatter.buildPrompt(
+    text: "",
+    style: .polish,
+    context: CursorContext(appName: "Notes"),
+    vocabulary: ["Wispr Flow"],
+    alternatives: []
+)
 let lowConfPrompt = AIFormatter.buildPrompt(
     text: "whisper flow",
     style: .polish,
     context: CursorContext(appName: "Notes"),
     vocabulary: ["Wispr Flow"],
-    alternatives: [],
+    alternatives: ["wisfer flow"],
     lowConfidence: ["whisper", "flow", "docks", "kubernits", "extra"]
 )
-expectTrue("Task 3: buildPrompt includes capped Uncertain words line before <dictation>",
-           lowConfPrompt.prefix.contains("Uncertain words: whisper, flow, docks, kubernits\nRewrite ONLY the speech inside <dictation>:\n<dictation>\n")
-           && !lowConfPrompt.prefix.contains("extra"))
+expectTrue("Step 6a: per-dictation Speech guesses and Uncertain words follow static prewarm prefix cleanly",
+           lowConfPrompt.prefix == prewarmedPrefixPrompt.prefix
+           && lowConfPrompt.full.hasPrefix(prewarmedPrefixPrompt.prefix)
+           && !lowConfPrompt.prefix.contains("Speech guesses:")
+           && !lowConfPrompt.prefix.contains("Uncertain words:")
+           && lowConfPrompt.full.contains("Speech guesses: wisfer flow\nUncertain words: whisper, flow, docks, kubernits\n<dictation>\nwhisper flow\n</dictation>")
+           && !lowConfPrompt.full.contains("extra"))
 
 print("— Task 4: Eval.canonicalNumbers & FactGuard time/number parity —")
 expectTrue("Task 4: clock forms normalize cleanly without matching H:MM:SS",

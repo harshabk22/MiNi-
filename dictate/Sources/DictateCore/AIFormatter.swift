@@ -76,8 +76,9 @@ public final class AIFormatter: @unchecked Sendable {
         """
     }
 
-    public static func buildPrefix(context: CursorContext?, vocabulary: [String], alternatives: [String],
-                                   lowConfidence: [String] = []) -> String {
+    /// Static per-session prefix prewarmed on key-down (`App`, `Before cursor`, `Spelling hints`, and static tag lead-in)
+    /// so per-dictation `Speech guesses:` / `Uncertain words:` always follow after and never invalidate KV cache.
+    public static func buildPrefix(context: CursorContext?, vocabulary: [String]) -> String {
         var parts: [String] = []
         if let ctx = context {
             var line = "App: \(ctx.appName)"
@@ -98,31 +99,33 @@ public final class AIFormatter: @unchecked Sendable {
         if !hints.isEmpty {
             parts.append("Spelling hints (only if spoken): \(hints.joined(separator: ", "))")
         }
-        var guesses: [String] = []
-        var guessChars = 0
-        for alt in alternatives.prefix(3) {
-            let trimmed = String(alt.prefix(100))
-            guard !trimmed.isEmpty, guessChars + trimmed.count <= 280 else { break }
-            guesses.append(trimmed)
-            guessChars += trimmed.count
-        }
-        if !guesses.isEmpty {
-            parts.append("Speech guesses: \(guesses.joined(separator: " | "))")
-        }
-        let uncertain = lowConfidence.prefix(4).map { String($0.prefix(32)) }.filter { !$0.isEmpty }
-        if !uncertain.isEmpty {
-            parts.append("Uncertain words: \(uncertain.joined(separator: ", "))")
-        }
-        parts.append("Rewrite ONLY the speech inside <dictation>:\n<dictation>\n")
-        return parts.joined(separator: "\n")
+        parts.append("Rewrite ONLY the speech inside <dictation>:")
+        return parts.joined(separator: "\n") + "\n"
     }
 
     public static func buildPrompt(text: String, style: FormatStyle, context: CursorContext?,
                                    vocabulary: [String], alternatives: [String],
                                    lowConfidence: [String] = []) -> (prefix: String, full: String) {
         if style == .polish {
-            let prefix = buildPrefix(context: context, vocabulary: vocabulary, alternatives: alternatives, lowConfidence: lowConfidence)
-            return (prefix, prefix + text + "\n</dictation>")
+            let prefix = buildPrefix(context: context, vocabulary: vocabulary)
+            var perDictation: [String] = []
+            var guesses: [String] = []
+            var guessChars = 0
+            for alt in alternatives.prefix(3) {
+                let trimmed = String(alt.prefix(100))
+                guard !trimmed.isEmpty, guessChars + trimmed.count <= 280 else { break }
+                guesses.append(trimmed)
+                guessChars += trimmed.count
+            }
+            if !guesses.isEmpty {
+                perDictation.append("Speech guesses: \(guesses.joined(separator: " | "))")
+            }
+            let uncertain = lowConfidence.prefix(4).map { String($0.prefix(32)) }.filter { !$0.isEmpty }
+            if !uncertain.isEmpty {
+                perDictation.append("Uncertain words: \(uncertain.joined(separator: ", "))")
+            }
+            let dynamicHeader = perDictation.isEmpty ? "" : perDictation.joined(separator: "\n") + "\n"
+            return (prefix, prefix + dynamicHeader + "<dictation>\n" + text + "\n</dictation>")
         }
         let names = Vocabulary.spellingHints(from: vocabulary).prefix(25).joined(separator: ", ")
         let header = names.isEmpty ? "" : "Spelling hints (only if spoken): \(names)\n"

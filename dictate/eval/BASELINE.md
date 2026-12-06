@@ -108,6 +108,7 @@ Old-app numbers come from 5a6c4b3 with only its eval harness patched to use thos
 | `SpeakerClusterer.attributeRemoteTurns (600t)` | 3 | 10656.6 ms / 10873.7 ms | 10583.1 ms / 10592.9 ms | **1177.7 ms / 1195.0 ms** | **1177.9 ms / 1179.4 ms** |
 | `AIFormatter (cold / un-prewarmed)` | 3 | 508.6 ms / 2042.5 ms | 508.1 ms / 1008.3 ms | 537.3 ms / 1455.4 ms | 531.8 ms / 1098.2 ms |
 | `AIFormatter (warm)` | 5 | 464.5 ms / 497.5 ms | 465.9 ms / 492.2 ms | 466.7 ms / 510.4 ms | 464.8 ms / 496.7 ms |
+| `AIFormatter (Step 6b structured edits, warm)` *(reverted)* | 5 | – | – | – | 771.5 ms / 877.3 ms |
 
 - Step 1–5 real-time synthetic streaming finalize latency (`dictatetest --audio --live --ai`): `76 ms` (Step 4) → `62 ms` (Step 5) from key-release chunk end to final formatted text. `MiniDictate` now also logs `finalize Yms · release→text Zms` (counts and ms only) per press in `finishRecording()`.
 
@@ -121,5 +122,7 @@ Old-app numbers come from 5a6c4b3 with only its eval harness patched to use thos
 | Step 3: `DictationTranscriber` (`en-US`, no custom LM) | 0% | 91.2% | 69% | 8.9% | 0.5% | 142 ms | **kept `SpeechTranscriber` default** |
 | Step 3: `DictationTranscriber` (`en-US`, `+ custom LM`) | 0% | 91.2% | 69% | 8.9% | – | 139 ms | **kept `SpeechTranscriber` default** (`dictation-lm` stays opt-in) |
 | **Step 5 final default** (`SpeechTranscriber`, Steps 1–5) | **47%** | **96.5%** | **94%** | **4.7%** | **2.8%** | **168 ms** | **kept** |
+| Step 6a: `prepare()` prefix alignment (`--ai --style polish`) | 6% | 89.4% | 69% | 4.7% | 11.2% | 172 ms | **kept** (format-cases AI `96.5% / 89%` at `482 ms` avg; smoke tests sped up `804→415 ms`, `398→312 ms`) |
+| Step 6b: `DynamicGenerationSchema` structured edit list | 31% | **96.5%** | 69% | 4.7% | 2.8% | 168 ms | **reverted** (layout `69% < 94%`; `1130 ms` clip AI avg & `771.5 ms` p50 `>= 300 ms`) |
 
 - **Step 5a note on `SpeechDetector` (macOS 27.2.1 build `26B131`):** `SpeechDetector(reportResults: true).results` yields zero events even on multi-second clear speech while paired with `SpeechTranscriber` or `DictationTranscriber`. `LiveSession.shouldSkipDrainOnRelease` therefore cancels immediately on `frames == 0`, pure digital silence (`!hasNonZeroSignal`), or explicit `detectorReported && !speechDetected && streamedWhileAttached` — never canceling real speech when `detector.results` stays empty.
