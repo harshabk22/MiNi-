@@ -120,7 +120,39 @@ expectTrue("makeDictationPreset configures alternatives, confidence, time ranges
            && longPreset.transcriptionOptions.contains(.punctuation)
            && !longPreset.contentHints.contains(.shortForm))
 let resolvedDictLoc = await SpeechEngine.resolvedDictationLocale()
-expectTrue("resolvedDictationLocale returns a valid non-empty locale", !resolvedDictLoc.identifier.isEmpty)
+expectTrue("resolvedDictationLocale pins to en-US (non-empty)",
+           !resolvedDictLoc.identifier.isEmpty
+           && resolvedDictLoc.language.languageCode?.identifier == "en"
+           && (resolvedDictLoc.region?.identifier ?? "US") == "US",
+           "got \(resolvedDictLoc.identifier)")
+
+let lmTmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("dictate-step3-lm-\(UUID().uuidString)", isDirectory: true)
+try? FileManager.default.createDirectory(at: lmTmpDir, withIntermediateDirectories: true)
+let lmVocabURL = lmTmpDir.appendingPathComponent("vocabulary.txt")
+try? "Rahul\nkubernits -> Kubernetes\nsnippet: my cal -> https://cal.example\n".write(to: lmVocabURL, atomically: true, encoding: .utf8)
+let lmUserRules = Vocabulary.loadUserRules(from: lmVocabURL)
+let lmPhrases = Vocabulary.customLMVocabulary(from: lmVocabURL)
+expectTrue("Step 3: Vocabulary.customLMVocabulary reads vocabulary.txt words + replacement targets only",
+           lmUserRules.words == ["Rahul"] && lmPhrases == ["Rahul", "Kubernetes"])
+let testLMConfig = SFSpeechLanguageModel.Configuration(
+    languageModel: lmTmpDir.appendingPathComponent("m.lm"),
+    vocabulary: lmTmpDir.appendingPathComponent("v.lm")
+)
+let customPreset = SpeechEngine.makeDictationPreset(longForm: false, modelConfiguration: testLMConfig)
+expectTrue("Step 3: makeDictationPreset attaches customizedLanguage content hint",
+           customPreset.contentHints.contains(.customizedLanguage(modelConfiguration: testLMConfig)))
+let ctxIDs = SpeechEngine.contextualIdentifiers(
+    from: CursorContext(appName: "Xcode", windowTitle: "SpeakerClusterer.swift — Mini",
+                        beforeCursor: "Please check DictationTranscriber and api_webhook v2 with Rahul"),
+    limit: 20
+)
+expectTrue("Step 3: contextualIdentifiers extracts temporary identifier hints without stopwords",
+           ctxIDs.contains("DictationTranscriber")
+           && ctxIDs.contains("api_webhook")
+           && ctxIDs.contains("v2")
+           && ctxIDs.contains("Rahul")
+           && !ctxIDs.contains("Please"))
+try? FileManager.default.removeItem(at: lmTmpDir)
 
 print("— vocabulary —")
 Vocabulary.ensureUserFile()
@@ -948,9 +980,31 @@ let countSyncMD = MeetingSummarizer.buildMarkdownDocument(
 expectTrue("YAML actions count matches rendered unique non-empty bullets",
            countSyncMD.contains("actions: 1\n") && countSyncMD.components(separatedBy: "\n- [ ] ").count == 2)
 let args = CommandLine.arguments
-// --engine dictation: run the speech tests with Apple's DictationTranscriber (in memory only, nothing saved)
+// --engine dictation|dictation-lm: run the speech tests with Apple's DictationTranscriber (+ custom LM)
 if let i = args.firstIndex(of: "--engine"), i + 1 < args.count { UserDefaults.standard.register(defaults: ["engine": args[i + 1]]) }
+if SpeechEngine.useCustomLanguageModel {
+    _ = await SpeechEngine.prepareCustomLanguageModelIfNeeded()
+}
 if args.contains("--audio") {
+    let lmDir = FileManager.default.temporaryDirectory.appendingPathComponent("dictate-live-lm-\(UUID().uuidString)", isDirectory: true)
+    try? FileManager.default.createDirectory(at: lmDir, withIntermediateDirectories: true)
+    let lmSrc = lmDir.appendingPathComponent("vocabulary.txt")
+    let lmCache = lmDir.appendingPathComponent("cache", isDirectory: true)
+    try? "Kubernetes\nantigravity -> Antigravity\n".write(to: lmSrc, atomically: true, encoding: .utf8)
+    let lmMgr = CustomLanguageModelManager(cacheDirectory: lmCache)
+    let cfg1 = await lmMgr.ensureReady(from: lmSrc)
+    let cfg2 = await lmMgr.ensureReady(from: lmSrc)
+    let buildsBeforeTouch = await lmMgr.buildCount
+    // Advance mtime by 2 seconds to verify mtime-triggered rebuild.
+    let futureMTime = Date().addingTimeInterval(2)
+    try? "Kubernetes\nantigravity -> Antigravity\nMiniDictate\n".write(to: lmSrc, atomically: true, encoding: .utf8)
+    try? FileManager.default.setAttributes([.modificationDate: futureMTime], ofItemAtPath: lmSrc.path)
+    let cfg3 = await lmMgr.ensureReady(from: lmSrc)
+    let buildsAfterTouch = await lmMgr.buildCount
+    expectTrue("Step 3: CustomLanguageModelManager compiles once per mtime and rebuilds only when mtime changes",
+               cfg1 != nil && cfg2 != nil && buildsBeforeTouch == 1 && cfg3 != nil && buildsAfterTouch == 2)
+    try? FileManager.default.removeItem(at: lmDir)
+
     print("— real speech model (generated voices) —")
     let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("dictate-test")
     try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)

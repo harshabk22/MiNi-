@@ -52,9 +52,14 @@ public enum SpeechEngine {
     }
 
     /// Preset for Apple's DictationTranscriber with N-best alternatives, confidence scores, and time ranges.
-    public static func makeDictationPreset(longForm: Bool = false) -> DictationTranscriber.Preset {
-        DictationTranscriber.Preset(
-            contentHints: longForm ? [] : [.shortForm],
+    public static func makeDictationPreset(longForm: Bool = false,
+                                           modelConfiguration: SFSpeechLanguageModel.Configuration? = nil) -> DictationTranscriber.Preset {
+        var hints: Set<DictationTranscriber.ContentHint> = longForm ? [] : [.shortForm]
+        if let modelConfiguration {
+            hints.insert(.customizedLanguage(modelConfiguration: modelConfiguration))
+        }
+        return DictationTranscriber.Preset(
+            contentHints: hints,
             transcriptionOptions: [.punctuation],
             reportingOptions: [.volatileResults, .alternativeTranscriptions],
             attributeOptions: [.transcriptionConfidence, .audioTimeRange]
@@ -79,36 +84,54 @@ public enum SpeechEngine {
     }
 
     /// Hidden switch for comparing engines on your own voice: `defaults write local.mini.dictate engine dictation`
-    /// uses Apple's DictationTranscriber (same models as macOS Dictation); anything else uses SpeechTranscriber.
-    public static var useDictation: Bool { UserDefaults.standard.string(forKey: "engine") == "dictation" }
+    /// (or `dictation-lm`) uses Apple's DictationTranscriber; anything else uses SpeechTranscriber.
+    private static var engineKey: String? { UserDefaults.standard.string(forKey: "engine") }
+    public static var useDictation: Bool { engineKey == "dictation" || engineKey == "dictation-lm" }
+    public static var useCustomLanguageModel: Bool {
+        engineKey == "dictation-lm" || UserDefaults.standard.bool(forKey: "useCustomLM")
+    }
 
-    /// Resolve a supported, installed English locale for DictationTranscriber without throwing on unsupported locales.
+    public static let customLMManager = CustomLanguageModelManager()
+
+    /// Triggers an asynchronous custom LM rebuild if `vocabulary.txt` changed, without blocking the caller.
+    public static func refreshCustomLanguageModelInBackground(from sourceURL: URL = Vocabulary.userFile) {
+        Task.detached(priority: .utility) {
+            _ = await customLMManager.ensureReady(from: sourceURL)
+        }
+    }
+
+    /// Ensures the `vocabulary.txt`-only custom language model is compiled for its current modification time.
+    public static func prepareCustomLanguageModelIfNeeded(from sourceURL: URL = Vocabulary.userFile) async -> SFSpeechLanguageModel.Configuration? {
+        await customLMManager.ensureReady(from: sourceURL)
+    }
+
+    /// Resolve a supported, installed en-US locale for DictationTranscriber (pinned to en-US; en-IN hurt accuracy).
     public static func resolvedDictationLocale() async -> Locale {
-        var candidates: [Locale] = []
-        if Locale.current.language.languageCode?.identifier == "en" {
-            candidates.append(Locale.current)
-            if let region = Locale.current.region?.identifier {
-                candidates.append(Locale(identifier: "en-\(region)"))
-            }
-        }
-        candidates.append(locale)
-        let preset = makeDictationPreset(longForm: false)
-        for candidate in candidates {
-            guard let supported = await DictationTranscriber.supportedLocale(equivalentTo: candidate) else { continue }
-            let probe = DictationTranscriber(locale: supported, preset: preset)
-            if await AssetInventory.status(forModules: [probe]) == .installed {
-                return supported
-            }
-        }
-        return await DictationTranscriber.supportedLocale(equivalentTo: locale) ?? locale
+        await DictationTranscriber.supportedLocale(equivalentTo: locale) ?? locale
     }
 
     private static func makeDictationModuleIfInstalled() async -> DictationTranscriber? {
-        let resolved = await resolvedDictationLocale()
-        guard let supported = await DictationTranscriber.supportedLocale(equivalentTo: resolved) else { return nil }
-        let t = DictationTranscriber(locale: supported, preset: makeDictationPreset(longForm: false))
-        guard await AssetInventory.status(forModules: [t]) == .installed else { return nil }
-        return t
+        let supported = await resolvedDictationLocale()
+        let lmConfig: SFSpeechLanguageModel.Configuration?
+        if useCustomLanguageModel {
+            lmConfig = await customLMManager.cachedConfiguration(from: Vocabulary.userFile)
+            if lmConfig == nil {
+                refreshCustomLanguageModelInBackground(from: Vocabulary.userFile)
+            }
+        } else {
+            lmConfig = nil
+        }
+        let t = DictationTranscriber(locale: supported, preset: makeDictationPreset(longForm: false, modelConfiguration: lmConfig))
+        if await AssetInventory.status(forModules: [t]) == .installed {
+            return t
+        }
+        if lmConfig != nil {
+            let base = DictationTranscriber(locale: supported, preset: makeDictationPreset(longForm: false))
+            if await AssetInventory.status(forModules: [base]) == .installed {
+                return base
+            }
+        }
+        return nil
     }
 
     private static func confidenceRuns(in text: AttributedString) -> [(String, Double?)] {
@@ -169,8 +192,40 @@ public enum SpeechEngine {
 
     static func context(_ vocab: [String]) -> AnalysisContext {
         let ctx = AnalysisContext()
-        if !vocab.isEmpty { ctx.contextualStrings[.general] = vocab }
+        var seen = Set<String>()
+        let unique = vocab.filter { !$0.isEmpty && seen.insert($0.lowercased()).inserted }
+        if !unique.isEmpty { ctx.contextualStrings[.general] = unique }
         return ctx
+    }
+
+    private static let identRegex = try! NSRegularExpression(pattern: "\\b[A-Za-z_][A-Za-z0-9_-]{1,39}\\b")
+    private static let identSkipStarters: Set<String> = [
+        "the", "this", "that", "these", "those", "what", "when", "where", "which", "who", "how", "why",
+        "please", "hello", "hey", "yes", "not", "now", "and", "for", "with", "from", "are", "can", "could",
+        "would", "should", "will", "let", "check", "make", "just", "note", "untitled", "window", "document"
+    ]
+
+    /// Extract temporary per-dictation identifiers from CursorContext (never persisted to vocabulary.txt).
+    public static func contextualIdentifiers(from context: CursorContext?, limit: Int = 20) -> [String] {
+        guard let context, limit > 0 else { return [] }
+        let combined = [context.windowTitle, context.beforeCursor].compactMap { $0 }.joined(separator: " ")
+        guard !combined.isEmpty else { return [] }
+        let ns = combined as NSString
+        var seen = Set<String>()
+        var out: [String] = []
+        for m in identRegex.matches(in: combined, range: NSRange(location: 0, length: ns.length)) {
+            let tok = ns.substring(with: m.range)
+            let low = tok.lowercased()
+            let hasInternalUpper = tok.dropFirst().contains(where: \.isUppercase)
+            let isAllCaps = tok.count >= 2 && tok.allSatisfy { $0.isUppercase || $0.isNumber || $0 == "_" }
+            let hasSymbolOrDigit = tok.contains("_") || tok.contains(where: \.isNumber)
+            let isProper = tok.first?.isUppercase == true && tok.count >= 3 && !identSkipStarters.contains(low)
+            guard hasInternalUpper || isAllCaps || hasSymbolOrDigit || isProper else { continue }
+            guard seen.insert(low).inserted else { continue }
+            out.append(tok)
+            if out.count >= limit { break }
+        }
+        return out
     }
 
     /// Transcribe an audio file (used by tests and the command-line tool).
@@ -440,6 +495,16 @@ public final class LiveSession: @unchecked Sendable {
         }
     }
 
+    /// Updates contextual strings on the live analyzer asynchronously without interrupting audio capture.
+    public func updateContext(vocab: [String]) {
+        Task {
+            guard (try? await setup?.value) != nil,
+                  !lock.withLock({ closed }),
+                  let analyzer else { return }
+            try? await analyzer.setContext(SpeechEngine.context(vocab))
+        }
+    }
+
     /// Final transcript plus N-best alternatives and low-confidence words (waits for a model that is still loading, so quick presses keep audio).
     public func finishWithMetadata() async -> (text: String, alternatives: [String], lowConfidence: [String]) {
         guard (try? await setup?.value) != nil else {
@@ -591,6 +656,11 @@ public final class LiveRecognizer: @unchecked Sendable {
         try await currentSession?.setup?.value
     }
 
+    /// Updates contextual strings on the active session asynchronously (e.g., temporary CursorContext identifiers).
+    public func updateContext(vocab: [String]) {
+        currentSession?.updateContext(vocab: vocab)
+    }
+
     /// Stop listening and return the final transcript plus N-best alternatives.
     public func stopWithAlternatives() async -> (text: String, alternatives: [String]) {
         await detach()?.finishWithAlternatives() ?? ("", [])
@@ -687,5 +757,179 @@ public final class LiveRecognizer: @unchecked Sendable {
             if engine.isRunning { engine.stop() }
             engine.inputNode.removeTap(onBus: 0)
         }, nil)
+    }
+}
+
+/// Builds and mtime-caches `SFCustomLanguageModelData` / `SFSpeechLanguageModel.Configuration` from `vocabulary.txt` only.
+public actor CustomLanguageModelManager {
+    private let cacheDirectory: URL
+    private let locale: Locale
+    private var lastBuiltMTime: TimeInterval?
+    private var cachedConfig: SFSpeechLanguageModel.Configuration?
+    private var inFlight: (mtime: TimeInterval, task: Task<SFSpeechLanguageModel.Configuration?, Never>)?
+    public private(set) var buildCount: Int = 0
+
+    public init(cacheDirectory: URL = Vocabulary.folder.appendingPathComponent("custom-lm", isDirectory: true),
+                locale: Locale = SpeechEngine.locale) {
+        self.cacheDirectory = cacheDirectory
+        self.locale = locale
+    }
+
+    private var trainingDataURL: URL { cacheDirectory.appendingPathComponent("training-data.bin") }
+    private var compiledModelURL: URL { cacheDirectory.appendingPathComponent("model.lm") }
+    private var compiledVocabURL: URL { cacheDirectory.appendingPathComponent("vocab.lm") }
+    private var mtimeMarkerURL: URL { cacheDirectory.appendingPathComponent("source-mtime.txt") }
+
+    private static func modificationTime(of url: URL) -> TimeInterval? {
+        guard let date = (try? FileManager.default.attributesOfItem(atPath: url.path)[.modificationDate]) as? Date else {
+            return nil
+        }
+        return date.timeIntervalSince1970
+    }
+
+    private func makeConfig() -> SFSpeechLanguageModel.Configuration {
+        SFSpeechLanguageModel.Configuration(languageModel: compiledModelURL, vocabulary: compiledVocabURL)
+    }
+
+    /// Returns a compiled configuration only if already cached for the source file's current modification time.
+    public func cachedConfiguration(from sourceURL: URL = Vocabulary.userFile) -> SFSpeechLanguageModel.Configuration? {
+        guard let mtime = Self.modificationTime(of: sourceURL) else { return nil }
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: compiledModelURL.path) else { return nil }
+        if let lastBuiltMTime, abs(lastBuiltMTime - mtime) < 0.001, let cachedConfig {
+            return cachedConfig
+        }
+        if let rawMarker = try? String(contentsOf: mtimeMarkerURL, encoding: .utf8),
+           let savedMTime = Double(rawMarker.trimmingCharacters(in: .whitespacesAndNewlines)),
+           abs(savedMTime - mtime) < 0.001 {
+            let cfg = makeConfig()
+            lastBuiltMTime = savedMTime
+            cachedConfig = cfg
+            return cfg
+        }
+        return nil
+    }
+
+    /// Rebuilds the custom language model asynchronously only when `vocabulary.txt`'s modification time has changed.
+    public func ensureReady(from sourceURL: URL = Vocabulary.userFile) async -> SFSpeechLanguageModel.Configuration? {
+        if let cached = cachedConfiguration(from: sourceURL) {
+            return cached
+        }
+        guard let mtime = Self.modificationTime(of: sourceURL) else {
+            lastBuiltMTime = nil
+            cachedConfig = nil
+            return nil
+        }
+        if let existing = inFlight, abs(existing.mtime - mtime) < 0.001 {
+            return await existing.task.value
+        }
+
+        let phrases = Vocabulary.customLMVocabulary(from: sourceURL)
+        guard !phrases.isEmpty else {
+            lastBuiltMTime = mtime
+            cachedConfig = nil
+            return nil
+        }
+
+        let dir = cacheDirectory
+        let loc = locale
+        let trainURL = trainingDataURL
+        let cfg = makeConfig()
+        let modURL = compiledModelURL
+        let vocURL = compiledVocabURL
+        let markerURL = mtimeMarkerURL
+        let helperURL = Self.locateHelperExecutable()
+        let task = Task<SFSpeechLanguageModel.Configuration?, Never> {
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                if let helperURL {
+                    try await Self.compileViaSandboxedHelper(helperURL, phrases: phrases, locale: loc,
+                                                             identifier: "local.mini.dictate.custom-lm",
+                                                             modelURL: modURL, vocabURL: vocURL)
+                } else {
+                    let data = SFCustomLanguageModelData(locale: loc, identifier: "local.mini.dictate.custom-lm", version: "1")
+                    for phrase in phrases {
+                        data.insert(phraseCount: SFCustomLanguageModelData.PhraseCount(phrase: phrase, count: 10))
+                    }
+                    try await data.export(to: trainURL)
+                    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                        SFSpeechLanguageModel.prepareCustomLanguageModel(for: trainURL, configuration: cfg, ignoresCache: true) { error in
+                            if let error { cont.resume(throwing: error) }
+                            else { cont.resume() }
+                        }
+                    }
+                }
+                try? String(mtime).write(to: markerURL, atomically: true, encoding: .utf8)
+                return cfg
+            } catch {
+                return nil
+            }
+        }
+        inFlight = (mtime, task)
+        let built = await task.value
+        inFlight = nil
+        if let built {
+            buildCount += 1
+            lastBuiltMTime = mtime
+            cachedConfig = built
+        }
+        return built
+    }
+
+    private struct HelperRequest: Codable {
+        let locale: String
+        let identifier: String
+        let phrases: [String]
+    }
+
+    private struct HelperResponse: Codable {
+        let modelBase64: String?
+        let vocabBase64: String?
+        let error: String?
+    }
+
+    private static func locateHelperExecutable() -> URL? {
+        let fm = FileManager.default
+        let execDir = URL(fileURLWithPath: CommandLine.arguments.first ?? "").deletingLastPathComponent()
+        let candidates = [
+            Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/DictateLMHelper.app/Contents/MacOS/DictateLMHelper"),
+            execDir.appendingPathComponent("DictateLMHelper.app/Contents/MacOS/DictateLMHelper"),
+            execDir.deletingLastPathComponent().appendingPathComponent("Mini Dictate.app/Contents/Helpers/DictateLMHelper.app/Contents/MacOS/DictateLMHelper"),
+        ]
+        return candidates.first { fm.isExecutableFile(atPath: $0.path) }
+    }
+
+    private static func compileViaSandboxedHelper(_ helperURL: URL, phrases: [String], locale: Locale,
+                                                identifier: String, modelURL: URL, vocabURL: URL) async throws {
+        let reqData = try JSONEncoder().encode(HelperRequest(locale: locale.identifier, identifier: identifier, phrases: phrases))
+        let stdoutData: Data = try await Task.detached(priority: .utility) {
+            let proc = Process()
+            proc.executableURL = helperURL
+            let stdinPipe = Pipe()
+            let stdoutPipe = Pipe()
+            proc.standardInput = stdinPipe
+            proc.standardOutput = stdoutPipe
+            proc.standardError = FileHandle.nullDevice
+            try proc.run()
+            stdinPipe.fileHandleForWriting.write(reqData)
+            try? stdinPipe.fileHandleForWriting.close()
+            let out = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
+            proc.waitUntilExit()
+            guard proc.terminationStatus == 0 else {
+                let errMsg = (try? JSONDecoder().decode(HelperResponse.self, from: out))?.error ?? "exit \(proc.terminationStatus)"
+                throw NSError(domain: "MiniDictate.CustomLM", code: Int(proc.terminationStatus),
+                              userInfo: [NSLocalizedDescriptionKey: errMsg])
+            }
+            return out
+        }.value
+        let resp = try JSONDecoder().decode(HelperResponse.self, from: stdoutData)
+        guard let modB64 = resp.modelBase64, let modBytes = Data(base64Encoded: modB64) else {
+            throw NSError(domain: "MiniDictate.CustomLM", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: resp.error ?? "Missing model payload"])
+        }
+        try modBytes.write(to: modelURL, options: .atomic)
+        if let vocB64 = resp.vocabBase64, let vocBytes = Data(base64Encoded: vocB64) {
+            try vocBytes.write(to: vocabURL, options: .atomic)
+        }
     }
 }

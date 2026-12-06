@@ -350,6 +350,9 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     func reloadVocab() {
         let rules = Vocabulary.loadRules()
         vocab = rules.words; replacements = rules.replacements; snippets = rules.snippets
+        if SpeechEngine.useDictation && SpeechEngine.useCustomLanguageModel {
+            SpeechEngine.refreshCustomLanguageModelInBackground()
+        }
     }
     @objc func toggleTriggerKey() {
         UserDefaults.standard.set(!useRightOption, forKey: "useRightOption")
@@ -490,6 +493,12 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                     guard let me = self, me.pressSeq == seq else { return }
                     me.pendingFocusElement = snap.element
                     me.pendingCursorContext = snap.context
+                    if let ctx = snap.context {
+                        let tempIDs = SpeechEngine.contextualIdentifiers(from: ctx)
+                        if !tempIDs.isEmpty && me.micOpen {
+                            me.recognizer.updateContext(vocab: me.vocab + tempIDs)
+                        }
+                    }
                     if me.recording && me.activeSessionSeq == seq {
                         if me.savedFocusElement == nil { me.savedFocusElement = snap.element }
                         if me.savedCursorContext == nil, let ctx = snap.context {
@@ -588,7 +597,8 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         if micOpen { return true }
         guard AVCaptureDevice.authorizationStatus(for: .audio) == .authorized else { return false }
         do {
-            try recognizer.begin(vocab: vocab); micOpen = true; micRestarts = 0
+            let contextualVocab = vocab + SpeechEngine.contextualIdentifiers(from: pendingCursorContext ?? savedCursorContext)
+            try recognizer.begin(vocab: contextualVocab); micOpen = true; micRestarts = 0
             if meetingRecorder.isRecording { meetingRecorder.setPausedForDictation(true) }
             watchMicrophone(session: recognizer.currentSession, attempt: 1)
             return true

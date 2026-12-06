@@ -101,6 +101,29 @@ public enum Vocabulary {
         return RulesSet(words: words, replacements: sortedReps, snippets: parsed.snippets)
     }
 
+    /// Reads only `vocabulary.txt` (words, replacement targets, snippets) without consulting assistant/data/memory.db.
+    public static func loadUserRules(from url: URL = userFile) -> RulesSet {
+        let userText = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        let parsed = parseUserLines(userText)
+        var seen = Set<String>()
+        let words = parsed.words.filter { seen.insert($0.lowercased()).inserted }
+        let sortedReps = parsed.replacements.sorted { $0.wrong.count > $1.wrong.count }
+        return RulesSet(words: words, replacements: sortedReps, snippets: parsed.snippets)
+    }
+
+    /// Words + replacement targets from `vocabulary.txt` ONLY for custom language model compilation (never reads memory.db).
+    public static func customLMVocabulary(from url: URL = userFile) -> [String] {
+        let rules = loadUserRules(from: url)
+        var seen = Set<String>()
+        var out: [String] = []
+        for raw in rules.words + rules.replacements.map(\.right) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed.lowercased()).inserted else { continue }
+            out.append(trimmed)
+        }
+        return out
+    }
+
     public static func load() -> [String] { loadRules().words }
 
     /// Filter out calendar words and single ordinary lowercase English words so LLM spelling hints never hijack greetings.
