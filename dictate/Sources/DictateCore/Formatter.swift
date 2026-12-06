@@ -31,7 +31,22 @@ public struct FormatResult: Sendable {
 
 /// Deterministic formatting rules: fast (<1 ms), predictable, and they never drop or invent words.
 public enum Rules {
-    static func re(_ p: String) -> NSRegularExpression { try! NSRegularExpression(pattern: p, options: [.caseInsensitive]) }
+    private struct RegexKey: Hashable {
+        let pattern: String
+        let optionsRaw: UInt
+    }
+    private static let regexLock = NSLock()
+    private static var regexCache: [RegexKey: NSRegularExpression] = [:]
+
+    static func re(_ p: String, options: NSRegularExpression.Options = [.caseInsensitive]) -> NSRegularExpression {
+        let key = RegexKey(pattern: p, optionsRaw: options.rawValue)
+        return regexLock.withLock {
+            if let cached = regexCache[key] { return cached }
+            let compiled = try! NSRegularExpression(pattern: p, options: options)
+            regexCache[key] = compiled
+            return compiled
+        }
+    }
     static func sub(_ s: String, _ p: String, _ t: String) -> String {
         re(p).stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: t)
     }
@@ -89,7 +104,7 @@ public enum Rules {
 
     /// Capital letter at the start of each sentence, line and list item.
     public static func capitalizeSentences(_ s: String) -> String {
-        let r = try! NSRegularExpression(pattern: "(^|(?<!\\be\\.g|\\bi\\.e|\\bvs|\\betc)[.?!]\\s+|\\n(?:• |\\d+\\. )?)([a-z])")
+        let r = re("(^|(?<!\\be\\.g|\\bi\\.e|\\bvs|\\betc)[.?!]\\s+|\\n(?:• |\\d+\\. )?)([a-z])", options: [])
         var out = s
         for m in r.matches(in: s, range: NSRange(s.startIndex..., in: s)).reversed() {
             let range = Range(m.range(at: 2), in: out)!
@@ -114,14 +129,13 @@ public enum Rules {
         guard items.allSatisfy({ !$0.isEmpty }) else { return nil }
         var tail = ""
         if let lastItem = items.last {
-            if let r = lastItem.range(of: "\\s*[.?!]\\s*\\band\\b.*$", options: [.regularExpression, .caseInsensitive]) {
+            if let m = re("\\s*[.?!]\\s*\\band\\b.*$").firstMatch(in: lastItem, range: NSRange(lastItem.startIndex..., in: lastItem)),
+               let r = Range(m.range, in: lastItem) {
                 tail = String(lastItem[r]).trimmingCharacters(in: CharacterSet(charactersIn: " ,.?!"))
                 if tail.lowercased().hasPrefix("and ") { tail = String(tail.dropFirst(4)) }
                 items[items.count - 1] = String(lastItem[..<r.lowerBound]).trimmingCharacters(in: CharacterSet(charactersIn: " ,"))
-            } else if let r = lastItem.range(
-                of: "\\s*,?\\s*\\band\\s+(?=(?:we|i|it)\\s+[\\w']+|(?:then\\s+)?please\\b|the\\s+\\w+(?:\\s+\\w+){0,3}\\s+(?:is|are|was|were|will|would|can|could|should|need|must|starts|ends)\\b).*$",
-                options: [.regularExpression, .caseInsensitive]
-            ) {
+            } else if let m = re("\\s*,?\\s*\\band\\s+(?=(?:we|i|it)\\s+[\\w']+|(?:then\\s+)?please\\b|the\\s+\\w+(?:\\s+\\w+){0,3}\\s+(?:is|are|was|were|will|would|can|could|should|need|must|starts|ends)\\b).*$").firstMatch(in: lastItem, range: NSRange(lastItem.startIndex..., in: lastItem)),
+                      let r = Range(m.range, in: lastItem) {
                 tail = String(lastItem[r]).trimmingCharacters(in: CharacterSet(charactersIn: " ,"))
                 if tail.lowercased().hasPrefix("and ") { tail = String(tail.dropFirst(4)) }
                 items[items.count - 1] = String(lastItem[..<r.lowerBound]).trimmingCharacters(in: CharacterSet(charactersIn: " ,"))
@@ -134,7 +148,8 @@ public enum Rules {
             "let's", "we're", "we'll", "we've", "i'm", "i'll", "i've", "you're", "you'll", "they're",
             "if", "the", "a", "an", "that", "this", "there", "here"
         ]
-        if let g = intro.range(of: "^(hey|hi|hello|dear)\\s*,?\\s*[\\w'-]+\\s*,?\\s*(so\\s*,?\\s*)?", options: [.regularExpression, .caseInsensitive]) {
+        if let m = re("^(hey|hi|hello|dear)\\s*,?\\s*[\\w'-]+\\s*,?\\s*(so\\s*,?\\s*)?").firstMatch(in: intro, range: NSRange(intro.startIndex..., in: intro)),
+           let g = Range(m.range, in: intro) {
             let words = intro[g].components(separatedBy: CharacterSet(charactersIn: " ,")).filter { !$0.isEmpty }
             if words.count >= 2 && !nonAddressees.contains(words[1].lowercased()) {
                 greeting = "\(words[0].capitalized) \(words[1]),\n\n"
@@ -309,10 +324,14 @@ public enum Faithfulness {
         "actually", "um", "uh", "1st", "2nd", "3rd", "4th", "5th", "first", "second", "third", "fourth", "fifth", "need",
         "things", "i", "mean", "it", "be", "are", "or", "also", "hey", "hi", "hello", "please", "then", "that", "this", "with"]
 
+    private static func stripListMarkers(_ s: String) -> String {
+        Rules.re("(?m)^\\s*(?:\\d+\\.|[-•*])\\s+", options: [])
+            .stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
+    }
+
     /// Content words in order (numbers as digits, so "twenty five" and "25" count as the same word).
     static func words(_ s: String) -> [String] {
-        let noMarkers = s.replacingOccurrences(of: "(?m)^\\s*(?:\\d+\\.|[-•*])\\s+", with: "", options: .regularExpression)
-        return Eval.words(noMarkers).filter { $0.count > 1 && !stop.contains($0) || $0.first?.isNumber == true }
+        Eval.words(stripListMarkers(s)).filter { $0.count > 1 && !stop.contains($0) || $0.first?.isNumber == true }
     }
 
     /// Longest common subsequence length: words kept in the same order.
@@ -356,18 +375,19 @@ public enum Faithfulness {
 
     /// Names and other capitalised words that are not at the start of a sentence ("Rahul", "Friday").
     static func names(_ s: String) -> Set<String> {
-        let r = try! NSRegularExpression(pattern: "(?<![.?!:]\\s)(?<![.?!:])(?<!^)(?<!\\n)(?<!\\n• )(?<!\\d\\.\\s)\\b([A-Z][a-zA-Z'-]+)", options: [.anchorsMatchLines])
+        let r = Rules.re("(?<![.?!:]\\s)(?<![.?!:])(?<!^)(?<!\\n)(?<!\\n• )(?<!\\d\\.\\s)\\b([A-Z][a-zA-Z'-]+)", options: [.anchorsMatchLines])
         let ns = s as NSString
         return Set(r.matches(in: s, range: NSRange(location: 0, length: ns.length)).map { ns.substring(with: $0.range(at: 1)).lowercased() }
             .filter { $0 != "i" && !$0.hasPrefix("i'") })
     }
 
     static func numbers(_ s: String) -> Set<String> {
-        Set(Eval.canonicalNumbers(s.replacingOccurrences(of: "(?m)^\\s*\\d+\\.\\s+", with: "", options: .regularExpression)))
+        let stripped = Rules.re("(?m)^\\s*\\d+\\.\\s+", options: []).stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "")
+        return Set(Eval.canonicalNumbers(stripped))
     }
 
     static func wordCount(_ s: String) -> Int {
-        Eval.words(s.replacingOccurrences(of: "(?m)^\\s*(?:\\d+\\.|[-•*])\\s+", with: "", options: .regularExpression)).count
+        Eval.words(stripListMarkers(s)).count
     }
 
     /// Hard rules no rewrite may break: same numbers, same names, same number of negations ("not", "don't"…).
@@ -420,7 +440,7 @@ public enum FactGuard {
     }
 
     private static func leadingProperNames(_ s: String) -> Set<String> {
-        let r = try! NSRegularExpression(pattern: "(?:^|[.?!:]\\s+|\\n(?:• |\\d+\\.\\s+)?)([A-Z][a-zA-Z'-]+)", options: [.anchorsMatchLines])
+        let r = Rules.re("(?:^|[.?!:]\\s+|\\n(?:• |\\d+\\.\\s+)?)([A-Z][a-zA-Z'-]+)", options: [.anchorsMatchLines])
         let ns = s as NSString
         var out: Set<String> = []
         for m in r.matches(in: s, range: NSRange(location: 0, length: ns.length)) {

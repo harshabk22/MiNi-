@@ -492,6 +492,11 @@ expect("Task 3: respects multi-word excluding set",
 expect("Task 3: isolates windows across sentence boundaries",
        NameFixer.apply("hello whisper. flow works", names: ["Wispr Flow"], lowConfidence: ["whisper", "flow"]).text,
        "hello whisper. flow works")
+
+print("— Step 2b: regex precompilation —")
+expectTrue("Step 2b: repeated Rules.apply calls stay deterministic with cached regexes",
+           Rules.apply("um i think the the server is ready", tone: .neutral) == "I think the server is ready"
+           && Rules.apply("um i think the the server is ready", tone: .neutral) == "I think the server is ready")
 let lowConfPrompt = AIFormatter.buildPrompt(
     text: "whisper flow",
     style: .polish,
