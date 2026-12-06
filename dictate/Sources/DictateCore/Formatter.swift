@@ -191,7 +191,7 @@ public enum Rules {
         var protectedTargets = Set<String>()
         for r in replacements {
             let escaped = NSRegularExpression.escapedPattern(for: r.wrong)
-            let rx = re("\\b\(escaped)\\b")
+            let rx = re("(?<!\\w)\(escaped)(?!\\w)")   // like \b, but also works when the phrase starts/ends with a symbol
             let range = NSRange(t.startIndex..., in: t)
             guard rx.firstMatch(in: t, range: range) != nil else { continue }
             let safeTarget = NSRegularExpression.escapedTemplate(for: r.right)

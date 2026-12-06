@@ -122,6 +122,11 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             DispatchQueue.main.async {
                 diag("listening failed: \(err.localizedDescription)")
                 guard let self else { return }
+                // A restart after the microphone changed failed: keep and deliver what was already heard.
+                if self.recording, (self.recognizer.currentSession?.framesReceived ?? 0) > 0 {
+                    self.finishRecording()
+                    return
+                }
                 let wasRecording = self.recording
                 self.micOpen = false
                 self.meetingRecorder.setPausedForDictation(false)
@@ -409,7 +414,11 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             return false
         }
         if type == .keyDown {
-            if code == 9 && swallowPasteLastUp { return true }
+            if code == 9 && swallowPasteLastUp {
+                // Held shortcut (autorepeat) keeps ⌘; a plain "v" means its key-up was missed — don't eat it.
+                if event.flags.contains(.maskCommand) { return true }
+                swallowPasteLastUp = false
+            }
             if Self.fnKeys.contains(code) || event.getIntegerValueField(.keyboardEventAutorepeat) != 0 { return false }
             if !recording && KeyPolicy.isPasteLastShortcut(code: code, flags: event.flags.rawValue) && !history.isEmpty {
                 swallowPasteLastUp = true
@@ -749,6 +758,8 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             historyStore.append(HistoryEntry(text: result.text, heard: heard, path: result.path, app: app?.localizedName ?? "?", date: Date()),
                                 to: &history)
             diag("result: \(result.path) · superseded by newer dictation · saved to history · \(String(format: "%.1f", Date().timeIntervalSince(runStartedAt)))s")
+            // Not silent: if no new dictation took over the pop-up (e.g. a quick 🌐 tap), say where the text went.
+            if !recording { status = "Last: saved to Recent"; hud.showNote("Saved to Recent — ⌃⌘V to paste", seconds: 3) }
             return
         }
         var focus = FocusProbe.focused(in: app)
@@ -1019,7 +1030,9 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                 Task.detached(priority: .userInitiated) {
                     if saveSamples {
                         let vp = VoiceprintStore()
-                        for (oldLbl, newName) in renameMap where !newName.isEmpty {
+                        // Only real names: an unedited "Speaker 1" field would blend different people into one voiceprint.
+                        for (oldLbl, newName) in renameMap
+                        where !newName.isEmpty && newName != oldLbl && !newName.hasPrefix("Speaker ") {
                             if let vec = centroids[oldLbl] { vp.upsert(name: newName, vector: vec) }
                         }
                     }

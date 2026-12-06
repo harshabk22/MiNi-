@@ -1648,7 +1648,7 @@ def call_tool(name: str, args: dict) -> str:
             return res
         if name == "search_meetings":
             print(f"{DIM}  🗂 searching meeting notes: {args.get('query', '')}{RESET}")
-            return search_meetings(args.get("query", ""), args.get("speaker", ""), mode=args.get("mode", "search"))
+            return search_meetings(args.get("query") or "", args.get("speaker") or "", mode=args.get("mode") or "search")
     except Exception as e:  # a broken tool must never crash the chat
         return f"Tool error: {e}"
     return f"Unknown tool '{name}'. Available: " + ", ".join(t["function"]["name"] for t in TOOLS) + "."

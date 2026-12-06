@@ -525,7 +525,7 @@ public enum DictateFormatter {
                                                                vocabulary: vocabulary, alternatives: chunkAlts,
                                                                cursorContext: chunkCtx, lowConfidence: chunkLow)
             guard let ai = resp.text else {
-                outChunks.append(Rules.fallbackFrame(chunk, tone: tone))
+                outChunks.append(style == .polish ? Rules.fallbackFrame(chunk, tone: tone) : chunk)
                 continue
             }
             let stripped = AIFormatter.stripPromptLeak(ai, original: chunk)
@@ -544,7 +544,7 @@ public enum DictateFormatter {
                     aiSucceeded += 1
                 } else {
                     aiRejected += 1
-                    outChunks.append(Rules.fallbackFrame(chunk, tone: tone))
+                    outChunks.append(chunk)   // literal: same as a short dictation — your words, unchanged
                 }
             }
         }

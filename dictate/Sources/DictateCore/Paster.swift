@@ -207,11 +207,17 @@ public enum Paster {
                                       after: latest,
                                       focusEditable: focusEditable,
                                       textCount: text.count) {
-                guard !isSecureInputActive && !FocusProbe.focused(in: app).secure else { return .secure }
-                guard await typeUnicode(text) else { return .secure }
-                try? await Task.sleep(nanoseconds: 80_000_000)
-                if let afterType = FocusProbe.focusedValue(in: app), afterType != before {
-                    outcome = .typed
+                // A slow app may still apply the ⌘V: look once more before typing, or the text lands twice.
+                try? await Task.sleep(nanoseconds: 300_000_000)
+                if let late = FocusProbe.focusedValue(in: app), late != before {
+                    if needle.isEmpty || late.contains(needle) { outcome = .verified }
+                } else {
+                    guard !isSecureInputActive && !FocusProbe.focused(in: app).secure else { return .secure }
+                    guard await typeUnicode(text) else { return .secure }
+                    try? await Task.sleep(nanoseconds: 80_000_000)
+                    if let afterType = FocusProbe.focusedValue(in: app), afterType != before {
+                        outcome = .typed
+                    }
                 }
             }
         }

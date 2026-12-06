@@ -155,6 +155,12 @@ expectTrue("parseUserLines splits on earliest arrow and longest-first replacemen
                Vocabulary.Replacement(wrong: "api", right: "API"),
                Vocabulary.Replacement(wrong: "api gateway", right: "API Gateway"),
            ].sorted { $0.wrong.count > $1.wrong.count }) == "use API Gateway now")
+expectTrue("replacements whose phrase starts or ends with a symbol still match, but never inside a word",
+           Rules.applyReplacements("we use .net and c++ daily", replacements: [
+               Vocabulary.Replacement(wrong: ".net", right: ".NET"),
+               Vocabulary.Replacement(wrong: "c++", right: "C++"),
+           ]) == "we use .NET and C++ daily"
+           && Rules.applyReplacements("planet", replacements: [Vocabulary.Replacement(wrong: "net", right: "NET")]) == "planet")
 let repPriority = await DictateFormatter.format("hey Rehal", tone: .code, style: .literal, useAI: false,
                                                 vocabulary: ["Rahul"],
                                                 replacements: [Vocabulary.Replacement(wrong: "Rehal", right: "Rahil")])
