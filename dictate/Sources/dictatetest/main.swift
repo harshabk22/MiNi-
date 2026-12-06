@@ -501,7 +501,12 @@ do {
                sched.starts(with: [10, 15, 25, 40, 60])
                && sched.reduce(0, +) == 450
                && sched.count < 15
-               && Paster.lateRecheckMs == 300)
+               && Paster.lateRecheckMs == 300
+               && Paster.clipboardSettleMs(bundleID: "com.apple.Terminal") == 10
+               && Paster.clipboardSettleMs(bundleID: "com.apple.TextEdit") == 10
+               && Paster.clipboardSettleMs(bundleID: "com.google.Chrome") == 45
+               && Paster.clipboardSettleMs(bundleID: "net.whatsapp.WhatsApp") == 45
+               && Paster.clipboardSettleMs(bundleID: nil) == 45)
     expectTrue("Step 5a: shouldSkipDrainOnRelease skips drain on zero frames, digital silence, or explicit no-speech stream while preserving speech/backlog",
                LiveSession.shouldSkipDrainOnRelease(frames: 0, detectorReported: false, speechDetected: false, hasNonZeroSignal: false, streamedWhileAttached: false)
                && LiveSession.shouldSkipDrainOnRelease(frames: 1600, detectorReported: false, speechDetected: false, hasNonZeroSignal: false, streamedWhileAttached: true)

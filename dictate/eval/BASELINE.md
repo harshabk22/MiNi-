@@ -111,6 +111,9 @@ Old-app numbers come from 5a6c4b3 with only its eval harness patched to use thos
 | `AIFormatter (Step 6b structured edits, warm)` *(reverted)* | 5 | – | – | – | 771.5 ms / 877.3 ms |
 
 - Synthetic streaming finalize latency (`dictatetest --audio --live --ai`): `63 ms` on final `main`; live interactive `diagnostics.log` across 6 real push-to-talk dictations measured `67–210 ms` (`finalize` / `release-to-transcript`).
+- Real two-track call parity (`SpeakerClusterer` windowed disk reads + exact $O(N^2)$ centroid-cosine vs. full in-memory load on saved `.caf` calls):
+  - `90.7s` call (`69` You / `65` remote turns): exact echo-bleed (`12/12`) & speaker attribution match (`["Speaker 1", "Speaker 2"]`), `62 ms` windowed vs. `65 ms` in-memory.
+  - `284.1s` call (`55` remote turns): exact speaker attribution match (`["Speaker 1", "Speaker 2", "Speaker 3"]`), `32 ms` windowed vs. `71 ms` in-memory (**2.2x faster** with flat RAM).
 
 #### Clip A/B Experiments (`--eval --eval-dir ~/Library/Application Support/MiniDictate/clips --user-vocab`, 32 clips)
 
