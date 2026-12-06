@@ -236,10 +236,12 @@ public enum FocusProbe {
 
     /// Caches the caption/speaker AXUIElement across `0.4 s` timer ticks so steady-state polls avoid walking 80 nodes.
     public final class CallSpeakerSampler: @unchecked Sendable {
+        private static let maxConsecutiveHits = 15
         private let lock = NSLock()
         private var cachedPID: pid_t = 0
         private var cachedElement: AXUIElement?
         private var missedTicks = 0
+        private var hitStreak = 0
         public private(set) var cacheHits = 0
         public private(set) var fullWalks = 0
 
@@ -250,16 +252,21 @@ public enum FocusProbe {
                 cachedPID = 0
                 cachedElement = nil
                 missedTicks = 0
+                hitStreak = 0
             }
         }
 
-        /// Reads the cached caption/speaker element directly when valid; falls back to bounded BFS on cache miss.
+        /// Reads the cached caption/speaker element directly when valid; falls back to bounded BFS on cache miss or periodic refresh.
         public func sampleSpeakerHint(pid: pid_t, ownName: String,
                                       directReader: ((AXUIElement) -> (valid: Bool, texts: [String]))? = nil,
                                       treeWalker: ((pid_t) -> [(element: AXUIElement, text: String)])? = nil) -> String? {
             let cached = lock.withLock { () -> AXUIElement? in
                 guard cachedPID == pid else {
-                    cachedPID = pid; cachedElement = nil; missedTicks = 0
+                    cachedPID = pid; cachedElement = nil; missedTicks = 0; hitStreak = 0
+                    return nil
+                }
+                if hitStreak >= Self.maxConsecutiveHits {
+                    cachedElement = nil; hitStreak = 0; missedTicks = 0
                     return nil
                 }
                 return cachedElement
@@ -281,12 +288,13 @@ public enum FocusProbe {
                         }
                     }
                     if let hint = CallDetector.extractSpeakerHint(from: collected, ownName: ownName) {
-                        lock.withLock { missedTicks = 0; cacheHits += 1 }
+                        lock.withLock { missedTicks = 0; hitStreak += 1; cacheHits += 1 }
                         return hint
                     }
                 }
                 let shouldInvalidate = lock.withLock { () -> Bool in
                     missedTicks += 1
+                    hitStreak = 0
                     if !res.valid || missedTicks >= 2 {
                         cachedElement = nil
                         missedTicks = 0
@@ -307,6 +315,7 @@ public enum FocusProbe {
                         cachedPID = pid
                         cachedElement = pair.element
                         missedTicks = 0
+                        hitStreak = 0
                     }
                     return hint
                 }

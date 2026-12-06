@@ -509,6 +509,15 @@ do {
                && !LiveSession.shouldSkipDrainOnRelease(frames: 1600, detectorReported: false, speechDetected: false, hasNonZeroSignal: true, streamedWhileAttached: false)
                && !LiveSession.shouldSkipDrainOnRelease(frames: 1600, detectorReported: true, speechDetected: true, hasNonZeroSignal: true, streamedWhileAttached: true)
                && !LiveSession.shouldSkipDrainOnRelease(frames: 1600, detectorReported: true, speechDetected: false, hasNonZeroSignal: true, streamedWhileAttached: false))
+    if let ilFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48000, channels: 2, interleaved: true),
+       let ilZero = AVAudioPCMBuffer(pcmFormat: ilFmt, frameCapacity: 64),
+       let ilRight = AVAudioPCMBuffer(pcmFormat: ilFmt, frameCapacity: 64) {
+        ilZero.frameLength = 64
+        ilRight.frameLength = 64
+        ilRight.floatChannelData![0][64 * 2 - 1] = 0.25
+        expectTrue("Audit: LiveSession.bufferHasSignal inspects interleaved multi-channel buffers without plane-1 OOB access",
+                   !LiveSession.bufferHasSignal(ilZero) && LiveSession.bufferHasSignal(ilRight))
+    }
 }
 let tmpHist = FileManager.default.temporaryDirectory.appendingPathComponent("mini-dictate-hist-test.json")
 try? FileManager.default.removeItem(at: tmpHist)
@@ -773,6 +782,27 @@ expectTrue("Step 4a: O(N^2) Lance-Williams clusters alternating speakers into 2 
            && lwAttributed[1].speaker == lwAttributed[3].speaker
            && lwAttributed[0].speaker != lwAttributed[1].speaker)
 
+// Audit: Exact centroid-cosine O(N^2) avoids UPGMA centroid-norm shrinkage splitting a varying speaker across turns.
+var variedSamples = [Float](repeating: 0, count: 16_000 * 32)
+var variedSegs: [TimedSegment] = []
+for idx in 0..<12 {
+    let start = Double(idx) * 2.4 + 0.1
+    let end = start + 1.9
+    let baseF0: Float = idx % 2 == 0 ? (112.0 + Float((idx / 2) % 3) * 8.0) : (240.0 + Float((idx / 2) % 3) * 10.0)
+    let s0 = Int(start * 16_000.0), s1 = Int(end * 16_000.0)
+    for s in s0..<s1 {
+        let t = Float(s) / 16_000.0
+        variedSamples[s] = (sinf(2 * .pi * baseF0 * t) * 0.5 + sinf(2 * .pi * (baseF0 * 2.1) * t) * 0.25) * 0.3
+    }
+    variedSegs.append(TimedSegment(start: start, end: end, text: "Varied turn \(idx).", speaker: ""))
+}
+let variedAttr = SpeakerClusterer.attributeRemoteTurns(segments: variedSegs, samples: variedSamples, hints: [], savedProfiles: [])
+expectTrue("Audit: exact O(N^2) centroid-cosine keeps pitch-varied 2-speaker sequence in 2 tracks",
+           Set(variedAttr.map(\.speaker)).count == 2
+           && variedAttr[0].speaker == variedAttr[4].speaker
+           && variedAttr[1].speaker == variedAttr[5].speaker,
+           "speakers=\(Set(variedAttr.map(\.speaker)))")
+
 // Step 4b: Windowed audio reads match full-file loadMono16k slices without loading entire files.
 let winTestURL = FileManager.default.temporaryDirectory.appendingPathComponent("dictate-step4b-\(UUID().uuidString).wav")
 if let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false),
@@ -796,6 +826,27 @@ if let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, 
                "slice=\(winSlice.count) attrMatch=\(windowedAttr.map(\.speaker) == lwAttributed.map(\.speaker)) bleed=\(winBleed.count)")
 }
 try? FileManager.default.removeItem(at: winTestURL)
+
+// Audit: 48 kHz stereo 0.05s short window flushes converter tail so sample count reaches >=790 (not cut short).
+let stereo48URL = FileManager.default.temporaryDirectory.appendingPathComponent("dictate-audit-48k-\(UUID().uuidString).wav")
+if let stFmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 2, interleaved: true),
+   let stPCM = AVAudioPCMBuffer(pcmFormat: stFmt, frameCapacity: 48_000) {
+    stPCM.frameLength = 48_000
+    for i in 0..<48_000 {
+        let v = sinf(2 * .pi * 220 * Float(i) / 48_000.0) * 0.25
+        stPCM.floatChannelData![0][2 * i] = v
+        stPCM.floatChannelData![0][2 * i + 1] = v
+    }
+    do {
+        let fSt = try AVAudioFile(forWriting: stereo48URL, settings: stFmt.settings, commonFormat: .pcmFormatFloat32, interleaved: true)
+        try fSt.write(from: stPCM)
+    }
+    let short48 = SpeakerClusterer.readMono16kWindow(url: stereo48URL, startSec: 0.20, endSec: 0.25)
+    expectTrue("Audit: 48k stereo short 0.05s window flushes resampler tail to >= 790 samples",
+               short48.count >= 790 && short48.count <= 832,
+               "count=\(short48.count)")
+}
+try? FileManager.default.removeItem(at: stereo48URL)
 
 // Step 4c: enrollVoiceprints ignores <1.5s fragments and enrolls from multiple >=1.5s clean turns.
 let vpEnrollSegs = [
@@ -839,6 +890,23 @@ let s5 = axSampler.sampleSpeakerHint(pid: 4242, ownName: "Harsha",
 expectTrue("Step 4e: CallSpeakerSampler hits cache without re-walking and refreshes after 2 misses",
            s1 == "Priya Patel" && s2 == "Priya Patel" && s3 == "Priya Patel"
            && s4 == nil && s5 == "Rahul Verma" && walkCount == 2 && axSampler.cacheHits >= 2)
+do {
+    let periodicSampler = FocusProbe.CallSpeakerSampler()
+    var pWalks = 0
+    _ = periodicSampler.sampleSpeakerHint(pid: 777, ownName: "Harsha",
+                                          directReader: { _ in (true, ["Priya Patel is speaking"]) },
+                                          treeWalker: { _ in pWalks += 1; return [(dummyEl, "Priya Patel is speaking")] })
+    for _ in 0..<15 {
+        _ = periodicSampler.sampleSpeakerHint(pid: 777, ownName: "Harsha",
+                                              directReader: { _ in (true, ["Priya Patel is speaking"]) },
+                                              treeWalker: { _ in pWalks += 1; return [(dummyEl, "Priya Patel is speaking")] })
+    }
+    let refreshed = periodicSampler.sampleSpeakerHint(pid: 777, ownName: "Harsha",
+                                                      directReader: { _ in (true, ["Priya Patel is speaking"]) },
+                                                      treeWalker: { _ in pWalks += 1; return [(dummyEl, "Rahul Verma is speaking")] })
+    expectTrue("Audit: CallSpeakerSampler periodically re-walks after 15 cache hits to recover sibling speaker shifts",
+               pWalks == 2 && refreshed == "Rahul Verma")
+}
 
 let vpURL = FileManager.default.temporaryDirectory.appendingPathComponent("mini-dictate-vp-test.json")
 try? FileManager.default.removeItem(at: vpURL)
@@ -1128,8 +1196,15 @@ if args.contains("--audio") {
     try? FileManager.default.setAttributes([.modificationDate: futureMTime], ofItemAtPath: lmSrc.path)
     let cfg3 = await lmMgr.ensureReady(from: lmSrc)
     let buildsAfterTouch = await lmMgr.buildCount
+    // Emptying vocabulary.txt should invalidate and remove stale compiled LM cache files.
+    let emptyMTime = Date().addingTimeInterval(4)
+    try? "".write(to: lmSrc, atomically: true, encoding: .utf8)
+    try? FileManager.default.setAttributes([.modificationDate: emptyMTime], ofItemAtPath: lmSrc.path)
+    let cfgEmpty = await lmMgr.ensureReady(from: lmSrc)
+    let staleExists = FileManager.default.fileExists(atPath: lmCache.appendingPathComponent("model.lm").path)
     expectTrue("Step 3: CustomLanguageModelManager compiles once per mtime and rebuilds only when mtime changes",
-               cfg1 != nil && cfg2 != nil && buildsBeforeTouch == 1 && cfg3 != nil && buildsAfterTouch == 2)
+               cfg1 != nil && cfg2 != nil && buildsBeforeTouch == 1 && cfg3 != nil && buildsAfterTouch == 2
+               && cfgEmpty == nil && !staleExists)
     try? FileManager.default.removeItem(at: lmDir)
 
     print("— real speech model (generated voices) —")

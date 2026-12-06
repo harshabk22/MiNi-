@@ -136,6 +136,20 @@ public enum SpeakerClusterer {
                     out.append(contentsOf: UnsafeBufferPointer(start: ch, count: Int(inBuf.frameLength)))
                 }
             }
+            if let converter {
+                let tailCap: AVAudioFrameCount = 512
+                while let tailBuf = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: tailCap) {
+                    var err: NSError?
+                    let st = converter.convert(to: tailBuf, error: &err) { _, status in
+                        status.pointee = .endOfStream
+                        return nil
+                    }
+                    if err == nil, tailBuf.frameLength > 0, let ch = tailBuf.floatChannelData?[0] {
+                        out.append(contentsOf: UnsafeBufferPointer(start: ch, count: Int(tailBuf.frameLength)))
+                    }
+                    if st == .endOfStream || st == .error || tailBuf.frameLength == 0 { break }
+                }
+            }
             return out
         }
     }
@@ -569,20 +583,33 @@ public enum SpeakerClusterer {
             features[i].cmvnCentroid = centered
         }
 
-        // O(N^2) agglomerative average-linkage (Lance–Williams UPGMA) over precomputed pairwise cosine matrix.
+        // O(N^2) exact centroid-cosine clustering: maintain unnormalized dot-product sums P[i,j] = <S_i, S_j>
+        // so cosine(normalizeL2(S_i), normalizeL2(S_j)) matches clusterCentroid() identically without O(N^3) scans.
         let mCount = voicedIndices.count
+        var dotMatrix = [Float](repeating: 0, count: mCount * mCount)
         var simMatrix = [Float](repeating: -2, count: mCount * mCount)
+        var sqNorm = [Float](repeating: 0, count: mCount)
+        var invNorm = [Float](repeating: 0, count: mCount)
+        for i in 0..<mCount {
+            let cA = features[voicedIndices[i]].cmvnCentroid
+            let selfDot = cosine(cA, cA)
+            dotMatrix[i * mCount + i] = selfDot
+            sqNorm[i] = selfDot
+            invNorm[i] = selfDot > 1e-12 ? 1.0 / selfDot.squareRoot() : 0
+        }
         for i in 0..<mCount {
             let cA = features[voicedIndices[i]].cmvnCentroid
             for j in (i + 1)..<mCount {
-                let s = cosine(cA, features[voicedIndices[j]].cmvnCentroid)
+                let d = cosine(cA, features[voicedIndices[j]].cmvnCentroid)
+                dotMatrix[i * mCount + j] = d
+                dotMatrix[j * mCount + i] = d
+                let s = d * invNorm[i] * invNorm[j]
                 simMatrix[i * mCount + j] = s
                 simMatrix[j * mCount + i] = s
             }
         }
         var memberLists: [[Int]] = voicedIndices.map { [$0] }
         var active = [Bool](repeating: true, count: mCount)
-        var sizes = [Float](repeating: 1.0, count: mCount)
         var activeCount = mCount
 
         while activeCount > 1 {
@@ -596,15 +623,21 @@ public enum SpeakerClusterer {
                 }
             }
             guard bestSim >= 0.10 else { break }
-            let wI = sizes[bestI], wJ = sizes[bestJ], wSum = wI + wJ
             let rowI = bestI * mCount
             let rowJ = bestJ * mCount
+            let newSq = sqNorm[bestI] + sqNorm[bestJ] + 2 * dotMatrix[rowI + bestJ]
+            sqNorm[bestI] = newSq
+            let invI: Float = newSq > 1e-12 ? 1.0 / newSq.squareRoot() : 0
+            invNorm[bestI] = invI
+            dotMatrix[rowI + bestI] = newSq
             for k in 0..<mCount where active[k] && k != bestI && k != bestJ {
-                let updated = (wI * simMatrix[rowI + k] + wJ * simMatrix[rowJ + k]) / wSum
-                simMatrix[rowI + k] = updated
-                simMatrix[k * mCount + bestI] = updated
+                let d = dotMatrix[rowI + k] + dotMatrix[rowJ + k]
+                dotMatrix[rowI + k] = d
+                dotMatrix[k * mCount + bestI] = d
+                let s = d * invI * invNorm[k]
+                simMatrix[rowI + k] = s
+                simMatrix[k * mCount + bestI] = s
             }
-            sizes[bestI] = wSum
             memberLists[bestI].append(contentsOf: memberLists[bestJ])
             memberLists[bestJ].removeAll()
             active[bestJ] = false

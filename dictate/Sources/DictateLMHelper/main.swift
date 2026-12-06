@@ -17,7 +17,7 @@ private struct HelperResponse: Codable {
 struct DictateLMHelperMain {
     private static func writeResponse(_ resp: HelperResponse) {
         if let data = try? JSONEncoder().encode(resp) {
-            FileHandle.standardOutput.write(data)
+            try? FileHandle.standardOutput.write(contentsOf: data)
         }
     }
 

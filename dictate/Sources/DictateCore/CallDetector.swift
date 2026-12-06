@@ -202,6 +202,7 @@ public final class CallMonitor: @unchecked Sendable {
     private var debouncer = CallDetector.Debouncer(delay: 4.0)
     private var seenActiveCall = false
     private var lastCallSeenAt: Date?
+    private var running = false
     private var processListener: AudioObjectPropertyListenerBlock?
     private var watchedProcessListeners: [AudioObjectID: AudioObjectPropertyListenerBlock] = [:]
 
@@ -223,6 +224,7 @@ public final class CallMonitor: @unchecked Sendable {
         }
         AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, scanQueue, block)
         lock.withLock {
+            running = true
             processListener = block
         }
         scanQueue.async { [weak self] in
@@ -234,6 +236,7 @@ public final class CallMonitor: @unchecked Sendable {
     public func stop() {
         let (t, listener, procListeners) = lock.withLock {
             () -> (DispatchSourceTimer?, AudioObjectPropertyListenerBlock?, [AudioObjectID: AudioObjectPropertyListenerBlock]) in
+            running = false
             let oldT = timer; timer = nil
             let oldL = processListener; processListener = nil
             let oldP = watchedProcessListeners; watchedProcessListeners.removeAll()
@@ -265,6 +268,7 @@ public final class CallMonitor: @unchecked Sendable {
 
     /// Attaches CoreAudio input/output listeners to current audio processes so idle calls need zero timer polling.
     private func syncProcessListeners() {
+        guard lock.withLock({ running }) else { return }
         let currentObjs = Set(MeetingRecorder.audioProcessObjects())
         let existing = lock.withLock { Set(watchedProcessListeners.keys) }
         for removed in existing.subtracting(currentObjs) {
@@ -278,6 +282,7 @@ public final class CallMonitor: @unchecked Sendable {
             }
         }
         for added in currentObjs.subtracting(existing) {
+            guard lock.withLock({ running }) else { break }
             let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
                 self?.scanQueue.async { self?.poll() }
             }
@@ -287,19 +292,36 @@ public final class CallMonitor: @unchecked Sendable {
                 )
                 AudioObjectAddPropertyListenerBlock(added, &addr, scanQueue, block)
             }
-            lock.withLock { watchedProcessListeners[added] = block }
+            let kept = lock.withLock { () -> Bool in
+                guard running else { return false }
+                watchedProcessListeners[added] = block
+                return true
+            }
+            if !kept {
+                for sel in [kAudioProcessPropertyIsRunningInput, kAudioProcessPropertyIsRunningOutput] {
+                    var addr = AudioObjectPropertyAddress(
+                        mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain
+                    )
+                    AudioObjectRemovePropertyListenerBlock(added, &addr, scanQueue, block)
+                }
+            }
         }
     }
 
     private func setDebounceTimerActive(_ active: Bool) {
         if active {
-            let needsCreate = lock.withLock { timer == nil }
+            let needsCreate = lock.withLock { running && timer == nil }
             guard needsCreate else { return }
             let t = DispatchSource.makeTimerSource(queue: scanQueue)
             t.schedule(deadline: .now() + 1.0, repeating: 1.5)
             t.setEventHandler { [weak self] in self?.poll() }
             t.resume()
-            lock.withLock { timer = t }
+            let stored = lock.withLock { () -> Bool in
+                guard running, timer == nil else { return false }
+                timer = t
+                return true
+            }
+            if !stored { t.cancel() }
         } else {
             let old = lock.withLock { () -> DispatchSourceTimer? in
                 let t = timer; timer = nil; return t
@@ -332,6 +354,7 @@ public final class CallMonitor: @unchecked Sendable {
     }
 
     private func poll() {
+        guard lock.withLock({ running }) else { return }
         let found = scanProcesses().first
         let outRunning = isCallOutputRunning()
         onCallOutputStateChanged?(outRunning)

@@ -222,7 +222,7 @@ public enum Paster {
                                       role: focus.role,
                                       before: before,
                                       after: latest,
-                                      focusEditable: focusEditable || focus.editable,
+                                      focusEditable: activatedApp ? focus.editable : (focusEditable || focus.editable),
                                       textCount: text.count) {
                 // A slow app may still apply the ⌘V: look once more before typing, or the text lands twice.
                 try? await Task.sleep(nanoseconds: lateRecheckMs * 1_000_000)

@@ -390,23 +390,25 @@ public final class LiveSession: @unchecked Sendable {
         return detectorReported && !speechDetected && streamedWhileAttached
     }
 
-    private static func bufferHasSignal(_ b: AVAudioPCMBuffer) -> Bool {
+    public static func bufferHasSignal(_ b: AVAudioPCMBuffer) -> Bool {
         let n = Int(b.frameLength), channels = Int(b.format.channelCount)
         guard n > 0, channels > 0 else { return false }
+        let planes = b.format.isInterleaved ? 1 : channels
+        let count = b.format.isInterleaved ? n * channels : n
         if let ch = b.floatChannelData {
-            for c in 0..<channels {
+            for c in 0..<planes {
                 let p = ch[c]
-                for i in 0..<n where p[i] != 0 { return true }
+                for i in 0..<count where p[i] != 0 { return true }
             }
         } else if let ch = b.int16ChannelData {
-            for c in 0..<channels {
+            for c in 0..<planes {
                 let p = ch[c]
-                for i in 0..<n where p[i] != 0 { return true }
+                for i in 0..<count where p[i] != 0 { return true }
             }
         } else if let ch = b.int32ChannelData {
-            for c in 0..<channels {
+            for c in 0..<planes {
                 let p = ch[c]
-                for i in 0..<n where p[i] != 0 { return true }
+                for i in 0..<count where p[i] != 0 { return true }
             }
         }
         return false
@@ -864,11 +866,19 @@ public actor CustomLanguageModelManager {
         SFSpeechLanguageModel.Configuration(languageModel: compiledModelURL, vocabulary: compiledVocabURL)
     }
 
+    private func clearCacheFiles() {
+        let fm = FileManager.default
+        for u in [trainingDataURL, compiledModelURL, compiledVocabURL, mtimeMarkerURL] {
+            try? fm.removeItem(at: u)
+        }
+    }
+
     /// Returns a compiled configuration only if already cached for the source file's current modification time.
     public func cachedConfiguration(from sourceURL: URL = Vocabulary.userFile) -> SFSpeechLanguageModel.Configuration? {
         guard let mtime = Self.modificationTime(of: sourceURL) else { return nil }
         let fm = FileManager.default
-        guard fm.fileExists(atPath: compiledModelURL.path) else { return nil }
+        guard fm.fileExists(atPath: compiledModelURL.path),
+              fm.fileExists(atPath: compiledVocabURL.path) else { return nil }
         if let lastBuiltMTime, abs(lastBuiltMTime - mtime) < 0.001, let cachedConfig {
             return cachedConfig
         }
@@ -891,6 +901,7 @@ public actor CustomLanguageModelManager {
         guard let mtime = Self.modificationTime(of: sourceURL) else {
             lastBuiltMTime = nil
             cachedConfig = nil
+            clearCacheFiles()
             return nil
         }
         if let existing = inFlight, abs(existing.mtime - mtime) < 0.001 {
@@ -901,6 +912,7 @@ public actor CustomLanguageModelManager {
         guard !phrases.isEmpty else {
             lastBuiltMTime = mtime
             cachedConfig = nil
+            clearCacheFiles()
             return nil
         }
 
@@ -984,7 +996,12 @@ public actor CustomLanguageModelManager {
             proc.standardOutput = stdoutPipe
             proc.standardError = FileHandle.nullDevice
             try proc.run()
-            stdinPipe.fileHandleForWriting.write(reqData)
+            let killer = DispatchWorkItem {
+                if proc.isRunning { proc.terminate() }
+            }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 30.0, execute: killer)
+            defer { killer.cancel() }
+            try stdinPipe.fileHandleForWriting.write(contentsOf: reqData)
             try? stdinPipe.fileHandleForWriting.close()
             let out = stdoutPipe.fileHandleForReading.readDataToEndOfFile()
             proc.waitUntilExit()
