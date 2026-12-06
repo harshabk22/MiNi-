@@ -929,13 +929,13 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
         meetingAXTimer?.invalidate()
         if let call {
             let ownName = NSFullUserName()
+            let axSampler = FocusProbe.CallSpeakerSampler()
             meetingAXTimer = Timer.scheduledTimer(withTimeInterval: 0.4, repeats: true) { [weak self] _ in
                 guard let self, self.meetingRecorder.isRecording else { self?.meetingAXTimer?.invalidate(); return }
                 let pid = call.pid
                 let offset = Date().timeIntervalSince(started)
                 Task.detached(priority: .utility) { [weak self] in
-                    let texts = FocusProbe.sampleCallSpeakerTexts(pid: pid)
-                    guard let name = CallDetector.extractSpeakerHint(from: texts, ownName: ownName) else { return }
+                    guard let name = axSampler.sampleSpeakerHint(pid: pid, ownName: ownName) else { return }
                     DispatchQueue.main.async {
                         guard let self, self.meetingRecorder.isRecording else { return }
                         if self.meetingHints.last?.name != name || (offset - (self.meetingHints.last?.offsetSeconds ?? -9)) >= 1.5 {
@@ -1007,31 +1007,16 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
             var labelVectors: [String: [Float]] = [:]
 
             if files.mode == .call, let oURL = files.othersURL {
-                do {
-                    let youSamples = SpeakerClusterer.loadMono16k(files.youURL)
-                    let oSamples = SpeakerClusterer.loadMono16k(oURL)
-                    youClean = SpeakerClusterer.suppressEchoBleed(youSegments: youRaw, otherSegments: othersRaw,
-                                                                    youSamples: youSamples, otherSamples: oSamples)
-                    remoteAttributed = SpeakerClusterer.attributeRemoteTurns(segments: othersRaw, samples: oSamples,
-                                                                             hints: hints, savedProfiles: profiles)
-                    for lbl in Set(remoteAttributed.map(\.speaker)) where !lbl.isEmpty {
-                        if let longest = remoteAttributed.filter({ $0.speaker == lbl }).max(by: { ($0.end - $0.start) < ($1.end - $1.start) }) {
-                            let vec = SpeakerClusterer.extractVector(samples: oSamples, startSec: longest.start, endSec: longest.end)
-                            if !vec.isEmpty { labelVectors[lbl] = vec }
-                        }
-                    }
-                }
-            } else {
-                let youSamples = SpeakerClusterer.loadMono16k(files.youURL)
-                youClean = []
-                remoteAttributed = SpeakerClusterer.attributeRemoteTurns(segments: youRaw, samples: youSamples,
+                youClean = SpeakerClusterer.suppressEchoBleed(youSegments: youRaw, otherSegments: othersRaw,
+                                                                youURL: files.youURL, otherURL: oURL)
+                remoteAttributed = SpeakerClusterer.attributeRemoteTurns(segments: othersRaw, audioURL: oURL,
                                                                          hints: hints, savedProfiles: profiles)
-                for lbl in Set(remoteAttributed.map(\.speaker)) where !lbl.isEmpty {
-                    if let longest = remoteAttributed.filter({ $0.speaker == lbl }).max(by: { ($0.end - $0.start) < ($1.end - $1.start) }) {
-                        let vec = SpeakerClusterer.extractVector(samples: youSamples, startSec: longest.start, endSec: longest.end)
-                        if !vec.isEmpty { labelVectors[lbl] = vec }
-                    }
-                }
+                labelVectors = SpeakerClusterer.enrollVoiceprints(segments: remoteAttributed, audioURL: oURL)
+            } else {
+                youClean = []
+                remoteAttributed = SpeakerClusterer.attributeRemoteTurns(segments: youRaw, audioURL: files.youURL,
+                                                                         hints: hints, savedProfiles: profiles)
+                labelVectors = SpeakerClusterer.enrollVoiceprints(segments: remoteAttributed, audioURL: files.youURL)
             }
 
             let merged = SpeakerClusterer.mergeTimeline(you: youClean, remote: remoteAttributed)

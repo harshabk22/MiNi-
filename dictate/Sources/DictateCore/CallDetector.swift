@@ -203,6 +203,7 @@ public final class CallMonitor: @unchecked Sendable {
     private var seenActiveCall = false
     private var lastCallSeenAt: Date?
     private var processListener: AudioObjectPropertyListenerBlock?
+    private var watchedProcessListeners: [AudioObjectID: AudioObjectPropertyListenerBlock] = [:]
 
     public init() {}
     deinit { stop() }
@@ -215,27 +216,31 @@ public final class CallMonitor: @unchecked Sendable {
             mElement: kAudioObjectPropertyElementMain
         )
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            self?.scanQueue.async { self?.poll() }
+            self?.scanQueue.async {
+                self?.syncProcessListeners()
+                self?.poll()
+            }
         }
         AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, scanQueue, block)
-        let t = DispatchSource.makeTimerSource(queue: scanQueue)
-        t.schedule(deadline: .now() + 1.0, repeating: 2.0)
-        t.setEventHandler { [weak self] in self?.poll() }
-        t.resume()
         lock.withLock {
-            timer = t
             processListener = block
+        }
+        scanQueue.async { [weak self] in
+            self?.syncProcessListeners()
+            self?.poll()
         }
     }
 
     public func stop() {
-        let (t, listener) = lock.withLock { () -> (DispatchSourceTimer?, AudioObjectPropertyListenerBlock?) in
+        let (t, listener, procListeners) = lock.withLock {
+            () -> (DispatchSourceTimer?, AudioObjectPropertyListenerBlock?, [AudioObjectID: AudioObjectPropertyListenerBlock]) in
             let oldT = timer; timer = nil
             let oldL = processListener; processListener = nil
+            let oldP = watchedProcessListeners; watchedProcessListeners.removeAll()
             debouncer.reset()
             seenActiveCall = false
             lastCallSeenAt = nil
-            return (oldT, oldL)
+            return (oldT, oldL, oldP)
         }
         t?.cancel()
         if let listener {
@@ -245,6 +250,61 @@ public final class CallMonitor: @unchecked Sendable {
                 mElement: kAudioObjectPropertyElementMain
             )
             AudioObjectRemovePropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &addr, scanQueue, listener)
+        }
+        for (obj, pBlock) in procListeners {
+            for sel in [kAudioProcessPropertyIsRunningInput, kAudioProcessPropertyIsRunningOutput] {
+                var addr = AudioObjectPropertyAddress(
+                    mSelector: sel,
+                    mScope: kAudioObjectPropertyScopeGlobal,
+                    mElement: kAudioObjectPropertyElementMain
+                )
+                AudioObjectRemovePropertyListenerBlock(obj, &addr, scanQueue, pBlock)
+            }
+        }
+    }
+
+    /// Attaches CoreAudio input/output listeners to current audio processes so idle calls need zero timer polling.
+    private func syncProcessListeners() {
+        let currentObjs = Set(MeetingRecorder.audioProcessObjects())
+        let existing = lock.withLock { Set(watchedProcessListeners.keys) }
+        for removed in existing.subtracting(currentObjs) {
+            if let pBlock = lock.withLock({ watchedProcessListeners.removeValue(forKey: removed) }) {
+                for sel in [kAudioProcessPropertyIsRunningInput, kAudioProcessPropertyIsRunningOutput] {
+                    var addr = AudioObjectPropertyAddress(
+                        mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain
+                    )
+                    AudioObjectRemovePropertyListenerBlock(removed, &addr, scanQueue, pBlock)
+                }
+            }
+        }
+        for added in currentObjs.subtracting(existing) {
+            let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                self?.scanQueue.async { self?.poll() }
+            }
+            for sel in [kAudioProcessPropertyIsRunningInput, kAudioProcessPropertyIsRunningOutput] {
+                var addr = AudioObjectPropertyAddress(
+                    mSelector: sel, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain
+                )
+                AudioObjectAddPropertyListenerBlock(added, &addr, scanQueue, block)
+            }
+            lock.withLock { watchedProcessListeners[added] = block }
+        }
+    }
+
+    private func setDebounceTimerActive(_ active: Bool) {
+        if active {
+            let needsCreate = lock.withLock { timer == nil }
+            guard needsCreate else { return }
+            let t = DispatchSource.makeTimerSource(queue: scanQueue)
+            t.schedule(deadline: .now() + 1.0, repeating: 1.5)
+            t.setEventHandler { [weak self] in self?.poll() }
+            t.resume()
+            lock.withLock { timer = t }
+        } else {
+            let old = lock.withLock { () -> DispatchSourceTimer? in
+                let t = timer; timer = nil; return t
+            }
+            old?.cancel()
         }
     }
 
@@ -277,7 +337,7 @@ public final class CallMonitor: @unchecked Sendable {
         onCallOutputStateChanged?(outRunning)
         let now = Date()
 
-        let (prompt, ended): (CallInfo?, Bool) = lock.withLock {
+        let (prompt, ended, keepTimer): (CallInfo?, Bool, Bool) = lock.withLock {
             if found != nil {
                 seenActiveCall = true
                 lastCallSeenAt = now
@@ -290,8 +350,9 @@ public final class CallMonitor: @unchecked Sendable {
                 lastCallSeenAt = nil
                 didEnd = true
             }
-            return (emitPrompt, didEnd)
+            return (emitPrompt, didEnd, found != nil || seenActiveCall)
         }
+        setDebounceTimerActive(keepTimer)
         if let prompt { onCallPrompt?(prompt) }
         if ended { onCallEnded?() }
     }

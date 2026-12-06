@@ -170,9 +170,30 @@ public enum FocusProbe {
 
     /// Bounded read-only sample of non-secure visible strings in an active call window (captions / speaker tiles).
     public static func sampleCallSpeakerTexts(pid: pid_t, limit: Int = 80) -> [String] {
+        sampleCallSpeakerElements(pid: pid, limit: limit).map(\.text)
+    }
+
+    private static func readElementTexts(_ el: AXUIElement) -> (valid: Bool, texts: [String]) {
+        AXUIElementSetMessagingTimeout(el, 0.08)
+        var roleVal: CFTypeRef?
+        let status = AXUIElementCopyAttributeValue(el, kAXRoleAttribute as CFString, &roleVal)
+        guard status == .success else { return (false, []) }
+        let role = (roleVal as? String) ?? ""
+        let subrole = string(el, kAXSubroleAttribute) ?? ""
+        if isSecureRole(role, subrole: subrole) { return (true, []) }
+        var texts: [String] = []
+        for attr in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
+            if let s = string(el, attr)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               s.count >= 2, s.count <= 160 {
+                texts.append(s)
+            }
+        }
+        return (true, texts)
+    }
+
+    private static func sampleCallSpeakerElements(pid: pid_t, limit: Int = 80) -> [(element: AXUIElement, text: String)] {
         guard AXIsProcessTrusted(), pid > 0, !Paster.isSecureInputActive else { return [] }
         let appEl = prepareAppElement(pid)
-        // Prefer any window whose title looks like a meeting (handles user switching to another browser window).
         var root: AXUIElement?
         var winRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(appEl, kAXWindowsAttribute as CFString, &winRef) == .success,
@@ -187,20 +208,16 @@ public enum FocusProbe {
         guard let root = root ?? element(appEl, kAXFocusedWindowAttribute) else { return [] }
         var queue = [root]
         var seen = 0
-        var out: [String] = []
+        var out: [(AXUIElement, String)] = []
         let deadline = Date().addingTimeInterval(0.09)
         while !queue.isEmpty, seen < limit, Date() < deadline {
             let el = queue.removeFirst()
             seen += 1
-            AXUIElementSetMessagingTimeout(el, 0.08)
-            let role = string(el, kAXRoleAttribute) ?? ""
-            let subrole = string(el, kAXSubroleAttribute) ?? ""
-            if isSecureRole(role, subrole: subrole) { continue }
-            for attr in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
-                if let s = string(el, attr)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   s.count >= 2, s.count <= 160 {
-                    out.append(s)
-                }
+            let res = readElementTexts(el)
+            guard res.valid else { continue }
+            for s in res.texts { out.append((el, s)) }
+            if res.texts.isEmpty, let role = string(el, kAXRoleAttribute), isSecureRole(role, subrole: string(el, kAXSubroleAttribute) ?? "") {
+                continue
             }
             var kids: CFTypeRef?
             if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &kids) == .success,
@@ -209,6 +226,87 @@ public enum FocusProbe {
             }
         }
         return out
+    }
+
+    /// Caches the caption/speaker AXUIElement across `0.4 s` timer ticks so steady-state polls avoid walking 80 nodes.
+    public final class CallSpeakerSampler: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cachedPID: pid_t = 0
+        private var cachedElement: AXUIElement?
+        private var missedTicks = 0
+        public private(set) var cacheHits = 0
+        public private(set) var fullWalks = 0
+
+        public init() {}
+
+        public func reset() {
+            lock.withLock {
+                cachedPID = 0
+                cachedElement = nil
+                missedTicks = 0
+            }
+        }
+
+        /// Reads the cached caption/speaker element directly when valid; falls back to bounded BFS on cache miss.
+        public func sampleSpeakerHint(pid: pid_t, ownName: String,
+                                      directReader: ((AXUIElement) -> (valid: Bool, texts: [String]))? = nil,
+                                      treeWalker: ((pid_t) -> [(element: AXUIElement, text: String)])? = nil) -> String? {
+            let cached = lock.withLock { () -> AXUIElement? in
+                guard cachedPID == pid else {
+                    cachedPID = pid; cachedElement = nil; missedTicks = 0
+                    return nil
+                }
+                return cachedElement
+            }
+
+            if let el = cached {
+                let reader = directReader ?? { FocusProbe.readElementTexts($0) }
+                var collected: [String] = []
+                let res = reader(el)
+                if res.valid {
+                    collected.append(contentsOf: res.texts)
+                    if directReader == nil {
+                        var kids: CFTypeRef?
+                        if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &kids) == .success,
+                           let arr = kids as? [AXUIElement] {
+                            for k in arr.prefix(8) {
+                                collected.append(contentsOf: reader(k).texts)
+                            }
+                        }
+                    }
+                    if let hint = CallDetector.extractSpeakerHint(from: collected, ownName: ownName) {
+                        lock.withLock { missedTicks = 0; cacheHits += 1 }
+                        return hint
+                    }
+                }
+                let shouldInvalidate = lock.withLock { () -> Bool in
+                    missedTicks += 1
+                    if !res.valid || missedTicks >= 2 {
+                        cachedElement = nil
+                        missedTicks = 0
+                        return true
+                    }
+                    cacheHits += 1
+                    return false
+                }
+                if !shouldInvalidate { return nil }
+            }
+
+            let walk = treeWalker ?? { FocusProbe.sampleCallSpeakerElements(pid: $0) }
+            let pairs = walk(pid)
+            lock.withLock { fullWalks += 1 }
+            for pair in pairs {
+                if let hint = CallDetector.extractSpeakerHint(from: [pair.text], ownName: ownName) {
+                    lock.withLock {
+                        cachedPID = pid
+                        cachedElement = pair.element
+                        missedTicks = 0
+                    }
+                    return hint
+                }
+            }
+            return CallDetector.extractSpeakerHint(from: pairs.map(\.text), ownName: ownName)
+        }
     }
 
     static func textBoxes(under root: AXUIElement, limit: Int) -> [AXUIElement] {

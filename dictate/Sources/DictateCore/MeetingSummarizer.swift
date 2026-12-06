@@ -152,24 +152,36 @@ public enum MeetingSummarizer {
         chunkLines(lines, maxTokens: maxTokens) { estimatedTokens($0) }
     }
 
-    private static func splitOversizedLine(_ line: String, maxTokens: Int, measure: (String) async -> Int) async -> [String] {
-        if await measure(line) <= maxTokens { return [line] }
+    /// Splits an oversized line into `(slice, tokenCount)` pairs using binary search (`O(log W)` token checks).
+    private static func splitOversizedLineWithCounts(_ line: String, maxTokens: Int,
+                                                     measure: (String) async -> Int) async -> [(line: String, tokens: Int)] {
+        let fullTok = await measure(line)
+        if fullTok <= maxTokens { return [(line, fullTok)] }
         let words = line.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-        var out: [String] = []
-        var cur: [String] = []
-        for w in words {
-            let candidate = (cur + [w]).joined(separator: " ")
-            if !cur.isEmpty {
-                let tok = await measure(candidate)
-                if tok > maxTokens {
-                    out.append(cur.joined(separator: " "))
-                    cur = [w]
-                    continue
+        var out: [(String, Int)] = []
+        var idx = 0
+        while idx < words.count {
+            var lo = 1, hi = words.count - idx
+            var bestLen = 1
+            var bestStr = words[idx]
+            var bestTok = await measure(bestStr)
+            if bestTok <= maxTokens {
+                lo = 2
+                while lo <= hi {
+                    let mid = (lo + hi) / 2
+                    let cand = words[idx..<(idx + mid)].joined(separator: " ")
+                    let tok = await measure(cand)
+                    if tok <= maxTokens {
+                        bestLen = mid; bestStr = cand; bestTok = tok
+                        lo = mid + 1
+                    } else {
+                        hi = mid - 1
+                    }
                 }
             }
-            cur.append(w)
+            out.append((bestStr, bestTok))
+            idx += bestLen
         }
-        if !cur.isEmpty { out.append(cur.joined(separator: " ")) }
         return out
     }
 
@@ -244,50 +256,62 @@ public enum MeetingSummarizer {
             : 0
         let lineMax = max(16, budget - (overlapLines > 0 ? overlapCap + headerTokens : 0))
 
-        var expanded: [String] = []
+        var expanded: [(line: String, tokens: Int)] = []
         for line in lines {
             let clean = line.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !clean.isEmpty else { continue }
-            expanded.append(contentsOf: await splitOversizedLine(clean, maxTokens: lineMax) { await countTokens($0, model: model) })
+            expanded.append(contentsOf: await splitOversizedLineWithCounts(clean, maxTokens: lineMax) { await countTokens($0, model: model) })
         }
         guard !expanded.isEmpty else { return [] }
 
         var chunks: [String] = []
-        var prevNewLines: [String] = []
+        var prevNewItems: [(line: String, tokens: Int)] = []
         var curNewLines: [String] = []
+        var curNewItems: [(line: String, tokens: Int)] = []
         var curPrefix = ""
+        var curTokens = 0
 
-        func startNewChunk(firstLine: String) async {
-            if prevNewLines.isEmpty || overlapLines <= 0 || overlapCap <= 0 {
+        func startNewChunk(firstItem: (line: String, tokens: Int)) async {
+            if prevNewItems.isEmpty || overlapLines <= 0 || overlapCap <= 0 {
                 curPrefix = ""
-                curNewLines = [firstLine]
+                curNewLines = [firstItem.line]
+                curNewItems = [firstItem]
+                curTokens = firstItem.tokens
                 return
             }
-            var overlap = await buildOverlapText(from: prevNewLines, overlapLines: overlapLines, capTokens: overlapCap, model: model)
+            var overlap = await buildOverlapText(from: prevNewItems.map(\.line), overlapLines: overlapLines,
+                                                 capTokens: overlapCap, model: model)
+            var prefixTokens = 0
             if !overlap.isEmpty {
-                let candidate = "[Prior context overlap]\n\(overlap)\n\n[New transcript]\n\(firstLine)"
-                if await countTokens(candidate, model: model) > budget {
-                    let lineTok = await countTokens(firstLine, model: model)
-                    let avail = max(0, budget - lineTok - headerTokens - 2)
+                prefixTokens = await countTokens("[Prior context overlap]\n\(overlap)\n\n[New transcript]\n", model: model)
+                if prefixTokens + firstItem.tokens > budget {
+                    let avail = max(0, budget - firstItem.tokens - headerTokens - 2)
                     overlap = avail > 0 ? await tailTruncateTurn(overlap, maxTokens: min(overlapCap, avail), model: model) : ""
+                    prefixTokens = overlap.isEmpty ? 0
+                        : await countTokens("[Prior context overlap]\n\(overlap)\n\n[New transcript]\n", model: model)
                 }
             }
             curPrefix = overlap.isEmpty ? "" : "[Prior context overlap]\n\(overlap)\n\n[New transcript]\n"
-            curNewLines = [firstLine]
+            curNewLines = [firstItem.line]
+            curNewItems = [firstItem]
+            curTokens = prefixTokens + firstItem.tokens
         }
 
-        for line in expanded {
+        // Count each line once and accumulate exact cached token budgets without re-tokenizing growing chunks.
+        for item in expanded {
             if curNewLines.isEmpty {
-                await startNewChunk(firstLine: line)
+                await startNewChunk(firstItem: item)
                 continue
             }
-            let candidate = curPrefix + (curNewLines + [line]).joined(separator: "\n")
-            if await countTokens(candidate, model: model) > budget {
+            let nextTokens = curTokens + 1 + item.tokens
+            if nextTokens > budget {
                 chunks.append(curPrefix + curNewLines.joined(separator: "\n"))
-                prevNewLines = curNewLines
-                await startNewChunk(firstLine: line)
+                prevNewItems = curNewItems
+                await startNewChunk(firstItem: item)
             } else {
-                curNewLines.append(line)
+                curNewLines.append(item.line)
+                curNewItems.append(item)
+                curTokens = nextTokens
             }
         }
         if !curNewLines.isEmpty {

@@ -1,3 +1,4 @@
+import ApplicationServices
 import AVFoundation
 import CoreAudio
 import DictateCore
@@ -712,6 +713,94 @@ let sameSamples = chirpB.map { $0 }
 let homogeneous = SpeakerClusterer.attributeRemoteTurns(segments: [sameA, sameB], samples: sameSamples, hints: [], savedProfiles: [])
 expectTrue("single homogeneous voice stays merged as one speaker (not split by CMVN)",
            Set(homogeneous.map(\.speaker)).count == 1)
+
+// Step 4a: O(N^2) Lance-Williams separates 2 harmonic speakers consistently across multi-turn sequences.
+var multiSamples = [Float](repeating: 0, count: 16_000 * 30)
+var multiSegs: [TimedSegment] = []
+for idx in 0..<12 {
+    let start = Double(idx) * 2.4 + 0.1
+    let end = start + 1.9
+    let f0: Float = idx % 2 == 0 ? 115.0 : 240.0
+    let s0 = Int(start * 16_000.0), s1 = Int(end * 16_000.0)
+    for s in s0..<s1 {
+        let t = Float(s) / 16_000.0
+        multiSamples[s] = (sinf(2 * .pi * f0 * t) * 0.5 + sinf(2 * .pi * (f0 * 2.15) * t) * 0.25) * 0.3
+    }
+    multiSegs.append(TimedSegment(start: start, end: end, text: "Turn \(idx) message.", speaker: ""))
+}
+let lwAttributed = SpeakerClusterer.attributeRemoteTurns(segments: multiSegs, samples: multiSamples, hints: [], savedProfiles: [])
+expectTrue("Step 4a: O(N^2) Lance-Williams clusters alternating speakers into 2 alternating tracks",
+           Set(lwAttributed.map(\.speaker)).count == 2
+           && lwAttributed[0].speaker == lwAttributed[2].speaker
+           && lwAttributed[1].speaker == lwAttributed[3].speaker
+           && lwAttributed[0].speaker != lwAttributed[1].speaker)
+
+// Step 4b: Windowed audio reads match full-file loadMono16k slices without loading entire files.
+let winTestURL = FileManager.default.temporaryDirectory.appendingPathComponent("dictate-step4b-\(UUID().uuidString).wav")
+if let fmt = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16_000, channels: 1, interleaved: false),
+   let pcm = AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(multiSamples.count)) {
+    pcm.frameLength = AVAudioFrameCount(multiSamples.count)
+    multiSamples.withUnsafeBufferPointer { src in
+        pcm.floatChannelData![0].update(from: src.baseAddress!, count: multiSamples.count)
+    }
+    do {
+        let fOut = try AVAudioFile(forWriting: winTestURL, settings: fmt.settings)
+        try fOut.write(from: pcm)
+    }
+    let winSlice = SpeakerClusterer.readMono16kWindow(url: winTestURL, startSec: 2.5, endSec: 4.4)
+    let windowedAttr = SpeakerClusterer.attributeRemoteTurns(segments: multiSegs, audioURL: winTestURL, hints: [], savedProfiles: [])
+    let winBleed = SpeakerClusterer.suppressEchoBleed(youSegments: [multiSegs[0]], otherSegments: [multiSegs[1]],
+                                                      youURL: winTestURL, otherURL: winTestURL)
+    expectTrue("Step 4b: readMono16kWindow & windowed attributeRemoteTurns match in-memory results",
+               abs(winSlice.count - Int(1.9 * 16_000)) <= 64
+               && windowedAttr.map(\.speaker) == lwAttributed.map(\.speaker)
+               && winBleed.isEmpty,
+               "slice=\(winSlice.count) attrMatch=\(windowedAttr.map(\.speaker) == lwAttributed.map(\.speaker)) bleed=\(winBleed.count)")
+}
+try? FileManager.default.removeItem(at: winTestURL)
+
+// Step 4c: enrollVoiceprints ignores <1.5s fragments and enrolls from multiple >=1.5s clean turns.
+let vpEnrollSegs = [
+    TimedSegment(start: 0.1, end: 1.0, text: "Quick hi.", speaker: "Shorty"),
+    TimedSegment(start: 0.1, end: 2.0, text: "First longer clean point.", speaker: "Priya"),
+    TimedSegment(start: 2.5, end: 4.9, text: "Second clean longer turn.", speaker: "Priya"),
+    TimedSegment(start: 9.7, end: 11.6, text: "Noisy draft.", speaker: "Priya", lowConfidence: ["Noisy", "draft"]),
+]
+let enrolledMap = SpeakerClusterer.enrollVoiceprints(segments: vpEnrollSegs, samples: multiSamples, minTurnSeconds: 1.5, maxTurns: 2)
+let singleTurnVec = SpeakerClusterer.extractVector(samples: multiSamples, startSec: 2.5, endSec: 4.9)
+let priyaVec = enrolledMap["Priya"] ?? []
+expectTrue("Step 4c: enrollVoiceprints skips <1.5s speakers and blends top clean >=1.5s turns",
+           enrolledMap["Shorty"] == nil && !priyaVec.isEmpty
+           && abs(SpeakerClusterer.cosine(priyaVec, singleTurnVec) - 1.0) > 0.001)
+
+// Step 4e: CallSpeakerSampler caches matched AX element across steady-state ticks and re-walks after 2 misses.
+let axSampler = FocusProbe.CallSpeakerSampler()
+let dummyEl = AXUIElementCreateSystemWide()
+var directResults: [(valid: Bool, texts: [String])] = [
+    (true, ["Priya Patel is speaking"]),
+    (true, ["Priya Patel is speaking"]),
+    (true, ["Other UI button"]),
+    (true, ["Other UI button"]),
+]
+var walkCount = 0
+let s1 = axSampler.sampleSpeakerHint(pid: 4242, ownName: "Harsha",
+                                     directReader: { _ in directResults.removeFirst() },
+                                     treeWalker: { _ in walkCount += 1; return [(dummyEl, "Priya Patel is speaking")] })
+let s2 = axSampler.sampleSpeakerHint(pid: 4242, ownName: "Harsha",
+                                     directReader: { _ in directResults.removeFirst() },
+                                     treeWalker: { _ in walkCount += 1; return [(dummyEl, "Priya Patel is speaking")] })
+let s3 = axSampler.sampleSpeakerHint(pid: 4242, ownName: "Harsha",
+                                     directReader: { _ in directResults.removeFirst() },
+                                     treeWalker: { _ in walkCount += 1; return [(dummyEl, "Priya Patel is speaking")] })
+let s4 = axSampler.sampleSpeakerHint(pid: 4242, ownName: "Harsha",
+                                     directReader: { _ in directResults.removeFirst() },
+                                     treeWalker: { _ in walkCount += 1; return [(dummyEl, "Priya Patel is speaking")] })
+let s5 = axSampler.sampleSpeakerHint(pid: 4242, ownName: "Harsha",
+                                     directReader: { _ in directResults.removeFirst() },
+                                     treeWalker: { _ in walkCount += 1; return [(dummyEl, "Rahul Verma is speaking")] })
+expectTrue("Step 4e: CallSpeakerSampler hits cache without re-walking and refreshes after 2 misses",
+           s1 == "Priya Patel" && s2 == "Priya Patel" && s3 == "Priya Patel"
+           && s4 == nil && s5 == "Rahul Verma" && walkCount == 2 && axSampler.cacheHits >= 2)
 
 let vpURL = FileManager.default.temporaryDirectory.appendingPathComponent("mini-dictate-vp-test.json")
 try? FileManager.default.removeItem(at: vpURL)

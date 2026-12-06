@@ -67,47 +67,87 @@ public enum SpeakerClusterer {
     private static let nMels = 24
     private static let nCeps = 16
 
-    // MARK: - Audio Loading & Causal Echo Bleed Suppression
+    // MARK: - Windowed Audio Loading & Causal Echo Bleed Suppression
+
+    /// Streams bounded time windows from an audio file at 16 kHz mono Float32 using `AVAudioFile.framePosition`.
+    final class WindowedAudioFile {
+        private let file: AVAudioFile
+        private let srcFmt: AVAudioFormat
+        private let converter: AVAudioConverter?
+        let durationSec: TimeInterval
+
+        init?(url: URL) {
+            guard let f = try? AVAudioFile(forReading: url), f.length > 0 else { return nil }
+            self.file = f
+            self.srcFmt = f.processingFormat
+            let target = MeetingRecorder.targetFormat
+            let needsConvert = srcFmt.sampleRate != target.sampleRate || srcFmt.channelCount != 1
+            if needsConvert {
+                let conv = AVAudioConverter(from: srcFmt, to: target)
+                conv?.downmix = true
+                self.converter = conv
+            } else {
+                self.converter = nil
+            }
+            self.durationSec = Double(f.length) / max(1.0, srcFmt.sampleRate)
+        }
+
+        /// Reads `[startSec, endSec]` as 16 kHz mono Float32 samples without loading the full recording into RAM.
+        func readWindow(startSec: TimeInterval, endSec: TimeInterval) -> [Float] {
+            guard startSec.isFinite, endSec.isFinite else { return [] }
+            let srcRate = max(1.0, srcFmt.sampleRate)
+            let startFrame = max(0, AVAudioFramePosition(floor(startSec * srcRate)))
+            let endFrame = min(file.length, AVAudioFramePosition(ceil(endSec * srcRate)))
+            guard endFrame > startFrame else { return [] }
+
+            file.framePosition = startFrame
+            converter?.reset()
+
+            let totalFrames = endFrame - startFrame
+            let chunkFrames: AVAudioFrameCount = 32_768
+            let target = MeetingRecorder.targetFormat
+            let ratio = target.sampleRate / srcRate
+            var out: [Float] = []
+            out.reserveCapacity(min(16_000 * 120, Int(Double(totalFrames) * ratio) + 64))
+
+            var remaining = totalFrames
+            while remaining > 0 {
+                let toRead = min(chunkFrames, AVAudioFrameCount(remaining))
+                guard let inBuf = AVAudioPCMBuffer(pcmFormat: srcFmt, frameCapacity: toRead) else { break }
+                do { try file.read(into: inBuf, frameCount: toRead) } catch { break }
+                guard inBuf.frameLength > 0 else { break }
+                remaining -= AVAudioFramePosition(inBuf.frameLength)
+
+                if let converter {
+                    let cap = max(64, AVAudioFrameCount(Double(inBuf.frameLength) * ratio) + 32)
+                    guard let outBuf = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: cap) else { continue }
+                    var fed = false
+                    var err: NSError?
+                    converter.convert(to: outBuf, error: &err) { _, status in
+                        if fed { status.pointee = .noDataNow; return nil }
+                        fed = true
+                        status.pointee = .haveData
+                        return inBuf
+                    }
+                    if err == nil, outBuf.frameLength > 0, let ch = outBuf.floatChannelData?[0] {
+                        out.append(contentsOf: UnsafeBufferPointer(start: ch, count: Int(outBuf.frameLength)))
+                    }
+                } else if let ch = inBuf.floatChannelData?[0] {
+                    out.append(contentsOf: UnsafeBufferPointer(start: ch, count: Int(inBuf.frameLength)))
+                }
+            }
+            return out
+        }
+    }
+
+    /// Reads a single `[startSec, endSec]` window at 16 kHz mono Float32 via `AVAudioFile.framePosition`.
+    public static func readMono16kWindow(url: URL, startSec: TimeInterval, endSec: TimeInterval) -> [Float] {
+        WindowedAudioFile(url: url)?.readWindow(startSec: startSec, endSec: endSec) ?? []
+    }
 
     public static func loadMono16k(_ url: URL) -> [Float] {
-        guard let file = try? AVAudioFile(forReading: url), file.length > 0 else { return [] }
-        let target = MeetingRecorder.targetFormat
-        let srcFmt = file.processingFormat
-        let needsConvert = srcFmt.sampleRate != target.sampleRate || srcFmt.channelCount != 1
-        let converter = needsConvert ? AVAudioConverter(from: srcFmt, to: target) : nil
-        converter?.downmix = true
-        let chunkFrames: AVAudioFrameCount = 32_768
-        var samples: [Float] = []
-        let expectedOut = Int(Double(file.length) * target.sampleRate / max(1, srcFmt.sampleRate)) + 1024
-        samples.reserveCapacity(max(0, min(expectedOut, 16_000 * 7200)))
-
-        while file.framePosition < file.length {
-            let remaining = AVAudioFrameCount(file.length - file.framePosition)
-            let toRead = min(chunkFrames, remaining)
-            guard let inBuf = AVAudioPCMBuffer(pcmFormat: srcFmt, frameCapacity: toRead) else { break }
-            do { try file.read(into: inBuf, frameCount: toRead) } catch { break }
-            guard inBuf.frameLength > 0 else { break }
-
-            if let converter {
-                let ratio = target.sampleRate / max(1, srcFmt.sampleRate)
-                let cap = max(64, AVAudioFrameCount(Double(inBuf.frameLength) * ratio) + 32)
-                guard let outBuf = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: cap) else { continue }
-                var fed = false
-                var err: NSError?
-                converter.convert(to: outBuf, error: &err) { _, status in
-                    if fed { status.pointee = .noDataNow; return nil }
-                    fed = true
-                    status.pointee = .haveData
-                    return inBuf
-                }
-                if err == nil, outBuf.frameLength > 0, let ch = outBuf.floatChannelData?[0] {
-                    samples.append(contentsOf: UnsafeBufferPointer(start: ch, count: Int(outBuf.frameLength)))
-                }
-            } else if let ch = inBuf.floatChannelData?[0] {
-                samples.append(contentsOf: UnsafeBufferPointer(start: ch, count: Int(inBuf.frameLength)))
-            }
-        }
-        return samples
+        guard let reader = WindowedAudioFile(url: url) else { return [] }
+        return reader.readWindow(startSec: 0, endSec: reader.durationSec)
     }
 
     /// Suppresses Track A ("You") segments caused by remote playback reaching the mic later (+0..80 ms causal delay).
@@ -115,35 +155,68 @@ public enum SpeakerClusterer {
                                          youSamples: [Float], otherSamples: [Float]) -> [TimedSegment] {
         guard !youSegments.isEmpty else { return [] }
         guard !youSamples.isEmpty, !otherSamples.isEmpty else { return youSegments }
-        return youSegments.filter { seg in
-            !isBleedSegment(seg, youSamples: youSamples, otherSamples: otherSamples, otherSegments: otherSegments)
+        return suppressBleedCore(
+            youSegments: youSegments,
+            otherSegments: otherSegments,
+            readYou: { sliceSamples(youSamples, startSec: $0, endSec: $1) },
+            readOther: { sliceSamples(otherSamples, startSec: $0, endSec: $1) }
+        )
+    }
+
+    /// Streaming/windowed overload reading only turn slices from disk so long calls use flat RAM.
+    public static func suppressEchoBleed(youSegments: [TimedSegment], otherSegments: [TimedSegment],
+                                         youURL: URL, otherURL: URL) -> [TimedSegment] {
+        guard !youSegments.isEmpty else { return [] }
+        guard let youReader = WindowedAudioFile(url: youURL),
+              let otherReader = WindowedAudioFile(url: otherURL) else { return youSegments }
+        return suppressBleedCore(
+            youSegments: youSegments,
+            otherSegments: otherSegments,
+            readYou: { youReader.readWindow(startSec: $0, endSec: $1) },
+            readOther: { otherReader.readWindow(startSec: $0, endSec: $1) }
+        )
+    }
+
+    private static func sliceSamples(_ samples: [Float], startSec: TimeInterval, endSec: TimeInterval) -> [Float] {
+        guard startSec.isFinite, endSec.isFinite else { return [] }
+        let s0 = max(0, Int(startSec * sampleRate))
+        let s1 = min(samples.count, Int(endSec * sampleRate))
+        guard s1 > s0 else { return [] }
+        return Array(samples[s0..<s1])
+    }
+
+    private static func suppressBleedCore(youSegments: [TimedSegment], otherSegments: [TimedSegment],
+                                          readYou: (TimeInterval, TimeInterval) -> [Float],
+                                          readOther: (TimeInterval, TimeInterval) -> [Float]) -> [TimedSegment] {
+        youSegments.filter { seg in
+            !isBleedSegment(seg, otherSegments: otherSegments, readYou: readYou, readOther: readOther)
         }
     }
 
-    private static func isBleedSegment(_ seg: TimedSegment, youSamples: [Float], otherSamples: [Float],
-                                       otherSegments: [TimedSegment]) -> Bool {
-        guard seg.start.isFinite, seg.end.isFinite else { return false }
-        let s0 = max(0, Int(seg.start * sampleRate))
-        let s1 = min(youSamples.count, Int(seg.end * sampleRate))
-        guard s1 - s0 >= 800 else { return false }
+    private static func isBleedSegment(_ seg: TimedSegment, otherSegments: [TimedSegment],
+                                       readYou: (TimeInterval, TimeInterval) -> [Float],
+                                       readOther: (TimeInterval, TimeInterval) -> [Float]) -> Bool {
+        guard seg.start.isFinite, seg.end.isFinite, seg.end - seg.start >= 0.05 else { return false }
+        let turnSamples = readYou(seg.start, seg.end)
+        guard turnSamples.count >= 800 else { return false }
 
         // Probe near the most energetic window inside the turn so leading silence/overlap doesn't hide real speech or bleed.
-        let winLen = min(3200, s1 - s0)
-        var bestWinStart = s0
+        let winLen = min(3200, turnSamples.count)
+        var bestLocalStart = 0
         var bestEnergy: Float = 0
-        for pos in stride(from: s0, through: max(s0, s1 - winLen), by: 800) {
-            let e = rms(Array(youSamples[pos..<(pos + winLen)]))
-            if e > bestEnergy { bestEnergy = e; bestWinStart = pos }
+        for pos in stride(from: 0, through: max(0, turnSamples.count - winLen), by: 800) {
+            let e = rms(Array(turnSamples[pos..<(pos + winLen)]))
+            if e > bestEnergy { bestEnergy = e; bestLocalStart = pos }
         }
         let rmsA = bestEnergy
         guard rmsA > 0.002 else { return false }
 
-        // Causal speaker-to-mic propagation: `other` played 0..80 ms (1280 samples) EARLIER than `you` recorded it.
-        let bStart = max(0, bestWinStart - 1280)
-        let bEnd = min(otherSamples.count, bestWinStart + winLen + 160)
-        guard bEnd - bStart >= winLen else { return false }
-        let aSlice = Array(youSamples[bestWinStart..<(bestWinStart + winLen)])
-        let bSlice = Array(otherSamples[bStart..<bEnd])
+        let absStartSec = seg.start + Double(bestLocalStart) / sampleRate
+        let winSec = Double(winLen) / sampleRate
+        // Causal speaker-to-mic propagation: `other` played 0..80 ms EARLIER than `you` recorded it.
+        let bSlice = readOther(max(0, absStartSec - 0.08), absStartSec + winSec + 0.01)
+        guard bSlice.count >= winLen else { return false }
+        let aSlice = Array(turnSamples[bestLocalStart..<(bestLocalStart + winLen)])
 
         let (maxCorr, bestRmsB) = causalCorrelation(sigA: aSlice, refB: bSlice, step: 4)
         if bestRmsB > rmsA * 0.85 && maxCorr >= 0.45 { return true }
@@ -255,6 +328,30 @@ public enum SpeakerClusterer {
         return v
     }
 
+    /// Reads `[startSec, endSec]` in bounded chunks so long turns never spike RAM, accumulating MFCC+F0 stats.
+    private static func extractStats(reader: WindowedAudioFile, startSec: TimeInterval, endSec: TimeInterval) -> (count: Int, sum: [Float]) {
+        guard startSec.isFinite, endSec.isFinite, endSec > startSec else { return (0, []) }
+        let chunkSec: TimeInterval = 15.0
+        var totalCount = 0
+        var totalSum: [Float] = []
+        var cur = startSec
+        while cur < endSec {
+            let next = min(endSec, cur + chunkSec)
+            let win = reader.readWindow(startSec: cur, endSec: next)
+            let stats = extractStats(samples: win, startSec: 0, endSec: Double(win.count) / sampleRate)
+            if stats.count > 0 {
+                if totalSum.isEmpty {
+                    totalSum = stats.sum
+                } else {
+                    vDSP_vadd(totalSum, 1, stats.sum, 1, &totalSum, 1, vDSP_Length(totalSum.count))
+                }
+                totalCount += stats.count
+            }
+            cur = next
+        }
+        return (totalCount, totalSum)
+    }
+
     private static func extractStats(samples: [Float], startSec: TimeInterval, endSec: TimeInterval) -> (count: Int, sum: [Float]) {
         guard startSec.isFinite, endSec.isFinite else { return (0, []) }
         let s0 = max(0, Int(startSec * sampleRate))
@@ -337,9 +434,83 @@ public enum SpeakerClusterer {
     public static func attributeRemoteTurns(segments: [TimedSegment], samples: [Float],
                                             hints: [SpeakerHint], savedProfiles: [VoiceprintEntry],
                                             defaultLabel: String = "Speaker 1") -> [TimedSegment] {
+        attributeTurnsCore(segments: segments, hints: hints, savedProfiles: savedProfiles, defaultLabel: defaultLabel) { seg in
+            extractStats(samples: samples, startSec: seg.start, endSec: seg.end)
+        }
+    }
+
+    /// Streaming/windowed attribution that reads only one turn window at a time via `AVAudioFile.framePosition`.
+    public static func attributeRemoteTurns(segments: [TimedSegment], audioURL: URL,
+                                            hints: [SpeakerHint], savedProfiles: [VoiceprintEntry],
+                                            defaultLabel: String = "Speaker 1") -> [TimedSegment] {
+        let reader = WindowedAudioFile(url: audioURL)
+        return attributeTurnsCore(segments: segments, hints: hints, savedProfiles: savedProfiles, defaultLabel: defaultLabel) { seg in
+            guard let reader else { return (0, []) }
+            return extractStats(reader: reader, startSec: seg.start, endSec: seg.end)
+        }
+    }
+
+    /// Enrolls voiceprint centroids from the top clean turns (`>= minTurnSeconds`, default 1.5 s) per speaker.
+    public static func enrollVoiceprints(segments: [TimedSegment], samples: [Float],
+                                         minTurnSeconds: TimeInterval = 1.5, maxTurns: Int = 4) -> [String: [Float]] {
+        enrollVoiceprintsCore(segments: segments, minTurnSeconds: minTurnSeconds, maxTurns: maxTurns) { seg in
+            extractStats(samples: samples, startSec: seg.start, endSec: seg.end)
+        }
+    }
+
+    /// Windowed voiceprint enrollment reading only selected clean turns (`>= minTurnSeconds`, default 1.5 s) from disk.
+    public static func enrollVoiceprints(segments: [TimedSegment], audioURL: URL,
+                                         minTurnSeconds: TimeInterval = 1.5, maxTurns: Int = 4) -> [String: [Float]] {
+        guard let reader = WindowedAudioFile(url: audioURL) else { return [:] }
+        return enrollVoiceprintsCore(segments: segments, minTurnSeconds: minTurnSeconds, maxTurns: maxTurns) { seg in
+            extractStats(reader: reader, startSec: seg.start, endSec: seg.end)
+        }
+    }
+
+    private static func enrollVoiceprintsCore(segments: [TimedSegment], minTurnSeconds: TimeInterval, maxTurns: Int,
+                                              extract: (TimedSegment) -> (count: Int, sum: [Float])) -> [String: [Float]] {
+        var out: [String: [Float]] = [:]
+        for lbl in Set(segments.map(\.speaker)) where !lbl.isEmpty {
+            let cleanTurns = segments.filter { seg in
+                seg.speaker == lbl
+                    && (seg.end - seg.start) >= minTurnSeconds
+                    && !seg.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }.sorted { a, b in
+                if a.lowConfidence.count != b.lowConfidence.count {
+                    return a.lowConfidence.count < b.lowConfidence.count
+                }
+                return (a.end - a.start) > (b.end - b.start)
+            }.prefix(maxTurns)
+
+            var totalCount = 0
+            var combinedSum: [Float] = []
+            for turn in cleanTurns {
+                let stats = extract(turn)
+                guard stats.count >= 25 else { continue }
+                if combinedSum.isEmpty {
+                    combinedSum = stats.sum
+                } else {
+                    vDSP_vadd(combinedSum, 1, stats.sum, 1, &combinedSum, 1, vDSP_Length(combinedSum.count))
+                }
+                totalCount += stats.count
+            }
+            if totalCount > 0, !combinedSum.isEmpty {
+                var c = Float(totalCount)
+                vDSP_vsdiv(combinedSum, 1, &c, &combinedSum, 1, vDSP_Length(combinedSum.count))
+                normalizeL2(&combinedSum)
+                out[lbl] = combinedSum
+            }
+        }
+        return out
+    }
+
+    private static func attributeTurnsCore(segments: [TimedSegment],
+                                           hints: [SpeakerHint], savedProfiles: [VoiceprintEntry],
+                                           defaultLabel: String,
+                                           extract: (TimedSegment) -> (count: Int, sum: [Float])) -> [TimedSegment] {
         guard !segments.isEmpty else { return [] }
         var features: [TurnFeatures] = segments.map { seg in
-            let stats = extractStats(samples: samples, startSec: seg.start, endSec: seg.end)
+            let stats = extract(seg)
             var raw = stats.sum
             if stats.count > 0 {
                 var c = Float(stats.count)
@@ -398,23 +569,49 @@ public enum SpeakerClusterer {
             features[i].cmvnCentroid = centered
         }
 
-        var clusters: [[Int]] = voicedIndices.map { [$0] }
-        while clusters.count > 1 {
+        // O(N^2) agglomerative average-linkage (Lance–Williams UPGMA) over precomputed pairwise cosine matrix.
+        let mCount = voicedIndices.count
+        var simMatrix = [Float](repeating: -2, count: mCount * mCount)
+        for i in 0..<mCount {
+            let cA = features[voicedIndices[i]].cmvnCentroid
+            for j in (i + 1)..<mCount {
+                let s = cosine(cA, features[voicedIndices[j]].cmvnCentroid)
+                simMatrix[i * mCount + j] = s
+                simMatrix[j * mCount + i] = s
+            }
+        }
+        var memberLists: [[Int]] = voicedIndices.map { [$0] }
+        var active = [Bool](repeating: true, count: mCount)
+        var sizes = [Float](repeating: 1.0, count: mCount)
+        var activeCount = mCount
+
+        while activeCount > 1 {
             var bestI = 0, bestJ = 1
             var bestSim: Float = -2
-            for i in 0..<clusters.count {
-                let cA = clusterCentroid(clusters[i], features: features, useCMVN: true)
-                for j in (i + 1)..<clusters.count {
-                    let cB = clusterCentroid(clusters[j], features: features, useCMVN: true)
-                    let sim = cosine(cA, cB)
-                    if sim > bestSim { bestSim = sim; bestI = i; bestJ = j }
+            for i in 0..<mCount where active[i] {
+                let rowOff = i * mCount
+                for j in (i + 1)..<mCount where active[j] {
+                    let s = simMatrix[rowOff + j]
+                    if s > bestSim { bestSim = s; bestI = i; bestJ = j }
                 }
             }
             guard bestSim >= 0.10 else { break }
-            clusters[bestI].append(contentsOf: clusters[bestJ])
-            clusters.remove(at: bestJ)
+            let wI = sizes[bestI], wJ = sizes[bestJ], wSum = wI + wJ
+            let rowI = bestI * mCount
+            let rowJ = bestJ * mCount
+            for k in 0..<mCount where active[k] && k != bestI && k != bestJ {
+                let updated = (wI * simMatrix[rowI + k] + wJ * simMatrix[rowJ + k]) / wSum
+                simMatrix[rowI + k] = updated
+                simMatrix[k * mCount + bestI] = updated
+            }
+            sizes[bestI] = wSum
+            memberLists[bestI].append(contentsOf: memberLists[bestJ])
+            memberLists[bestJ].removeAll()
+            active[bestJ] = false
+            activeCount -= 1
         }
 
+        var clusters = (0..<mCount).filter { active[$0] }.map { memberLists[$0] }
         clusters.sort { ($0.min() ?? 0) < ($1.min() ?? 0) }
         var clusterLabels: [Int: String] = [:]
         var nextSpeakerNum = 1
@@ -434,6 +631,7 @@ public enum SpeakerClusterer {
             for m in members { assigned[m] = clusterLabels[cIdx] }
         }
 
+        let clusterCMYNCentroids = clusters.map { clusterCentroid($0, features: features, useCMVN: true) }
         return segments.indices.map { i in
             var seg = segments[i]
             if let explicit = features[i].hintName {
@@ -441,9 +639,9 @@ public enum SpeakerClusterer {
             } else if let lbl = assigned[i] {
                 seg.speaker = lbl
             } else if !features[i].cmvnCentroid.isEmpty {
-                let bestCluster = clusters.indices.max {
-                    cosine(features[i].cmvnCentroid, clusterCentroid(clusters[$0], features: features, useCMVN: true))
-                        < cosine(features[i].cmvnCentroid, clusterCentroid(clusters[$1], features: features, useCMVN: true))
+                let bestCluster = clusterCMYNCentroids.indices.max {
+                    cosine(features[i].cmvnCentroid, clusterCMYNCentroids[$0])
+                        < cosine(features[i].cmvnCentroid, clusterCMYNCentroids[$1])
                 }
                 seg.speaker = bestCluster.flatMap { clusterLabels[$0] } ?? defaultLabel
             } else {
