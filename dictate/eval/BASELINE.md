@@ -96,21 +96,21 @@ frozen copy of 32 labelled clips (8 of the 40 were deleted by the old app's clip
 
 Old-app numbers come from 5a6c4b3 with only its eval harness patched to use those settings.
 
-### Performance & Accuracy Experiments (`dictate-perf`, 2026-12-06)
+### Performance & Accuracy Experiments (2026-12-06)
 
 #### `--bench` Microbenchmarks (`macOS 27.2.1 — Version 27.2.1 (Build 26B131)`)
 
-| operation | samples | Step 1 before (p50 / p95) | Step 2 regex cache (p50 / p95) | Step 4 meeting speed (p50 / p95) | Step 5 final (p50 / p95) |
+| operation | samples | Step 1 before (p50 / p95) | Step 2 regex cache (p50 / p95) | Step 4 meeting speed (p50 / p95) | Final post-audit (p50 / p95) |
 |---|---|---|---|---|---|
-| `Rules.apply` | 350 | 0.400 ms / 0.806 ms | **0.132 ms / 0.513 ms** | 0.132 ms / 0.509 ms | **0.133 ms / 0.512 ms** |
-| `DictateFormatter.format (rules)` | 350 | 1.009 ms / 2.324 ms | **0.678 ms / 2.005 ms** | 0.678 ms / 2.019 ms | **0.719 ms / 2.121 ms** |
-| `SpeakerClusterer.attributeRemoteTurns (300t)` | 5 | 1797.4 ms / 1801.6 ms | 1813.8 ms / 1825.6 ms | **572.3 ms / 574.1 ms** | **572.0 ms / 575.1 ms** |
-| `SpeakerClusterer.attributeRemoteTurns (600t)` | 3 | 10656.6 ms / 10873.7 ms | 10583.1 ms / 10592.9 ms | **1177.7 ms / 1195.0 ms** | **1177.9 ms / 1179.4 ms** |
-| `AIFormatter (cold / un-prewarmed)` | 3 | 508.6 ms / 2042.5 ms | 508.1 ms / 1008.3 ms | 537.3 ms / 1455.4 ms | 531.8 ms / 1098.2 ms |
-| `AIFormatter (warm)` | 5 | 464.5 ms / 497.5 ms | 465.9 ms / 492.2 ms | 466.7 ms / 510.4 ms | 464.8 ms / 496.7 ms |
+| `Rules.apply` | 350 | 0.400 ms / 0.806 ms | **0.132 ms / 0.513 ms** | 0.132 ms / 0.509 ms | **0.131 ms / 0.507 ms** |
+| `DictateFormatter.format (rules)` | 350 | 1.009 ms / 2.324 ms | **0.678 ms / 2.005 ms** | 0.678 ms / 2.019 ms | **0.676 ms / 2.008 ms** |
+| `SpeakerClusterer.attributeRemoteTurns (300t)` | 5 | 1797.4 ms / 1801.6 ms | 1813.8 ms / 1825.6 ms | **572.3 ms / 574.1 ms** | **573.0 ms / 577.9 ms** |
+| `SpeakerClusterer.attributeRemoteTurns (600t)` | 3 | 10656.6 ms / 10873.7 ms | 10583.1 ms / 10592.9 ms | **1177.7 ms / 1195.0 ms** | **1184.3 ms / 1216.2 ms** |
+| `AIFormatter (cold / un-prewarmed)` | 3 | 508.6 ms / 2042.5 ms | 508.1 ms / 1008.3 ms | 537.3 ms / 1455.4 ms | 516.1 ms / 1524.2 ms |
+| `AIFormatter (warm)` | 5 | 464.5 ms / 497.5 ms | 465.9 ms / 492.2 ms | 466.7 ms / 510.4 ms | 466.3 ms / 501.0 ms |
 | `AIFormatter (Step 6b structured edits, warm)` *(reverted)* | 5 | – | – | – | 771.5 ms / 877.3 ms |
 
-- Step 1–5 real-time synthetic streaming finalize latency (`dictatetest --audio --live --ai`): `76 ms` (Step 4) → `62 ms` (Step 5) from key-release chunk end to final formatted text. `MiniDictate` now also logs `finalize Yms · release→text Zms` (counts and ms only) per press in `finishRecording()`.
+- Synthetic streaming finalize latency (`dictatetest --audio --live --ai`): `63 ms` on final `main`; live interactive `diagnostics.log` across 6 real push-to-talk dictations measured `67–210 ms` (`finalize` / `release-to-transcript`).
 
 #### Clip A/B Experiments (`--eval --eval-dir ~/Library/Application Support/MiniDictate/clips --user-vocab`, 32 clips)
 

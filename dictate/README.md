@@ -52,6 +52,7 @@ about 1 in 12 of your words.
 ```bash
 .build/dictatetest                       # rules, names, safety check (instant)
 .build/dictatetest --audio --live --ai   # + speech model, live streaming path, Apple AI
+.build/dictatetest --bench               # p50/p95 latency benchmarks
 .build/dictatetest --eval --audio --ai   # quality score on eval/*.tsv (add --verbose to see each miss)
 .build/dictatetest --eval --ai --eval-dir ~/MiniDictateClips   # score your own recordings: clip.wav + clip.txt
 #   add --user-vocab to use your Names & words list, --style polish to score Clean rewrite.
