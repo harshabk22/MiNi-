@@ -304,8 +304,8 @@ public final class LiveSession: @unchecked Sendable {
             for try await (text, isFinal, segAlts, runs) in texts {
                 if isFinal {
                     s = SpeechEngine.join(s, text)
-                    let merged = SpeechEngine.mergeAlternatives(segAlts, primary: text, limit: 2)
-                    for a in merged where !alts.contains(a) && alts.count < 6 { alts.append(a) }
+                    let merged = SpeechEngine.mergeAlternatives(segAlts, primary: text, limit: 4)
+                    for a in merged where !alts.contains(a) && alts.count < 12 { alts.append(a) }
                     lowConfRuns.append(contentsOf: runs)
                 } else {
                     partial?(SpeechEngine.join(s, text))
@@ -739,6 +739,11 @@ public final class LiveRecognizer: @unchecked Sendable {
     /// Stop listening and return the final transcript plus N-best alternatives.
     public func stopWithAlternatives() async -> (text: String, alternatives: [String]) {
         await detach()?.finishWithAlternatives() ?? ("", [])
+    }
+
+    /// Stop listening and return the final transcript, N-best alternatives, and low-confidence tokens.
+    public func stopWithMetadata() async -> (text: String, alternatives: [String], lowConfidence: [String]) {
+        await detach()?.finishWithMetadata() ?? ("", [], [])
     }
 
     /// Stop listening and return the final transcript.

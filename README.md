@@ -99,7 +99,7 @@ either is still on. Or keep 🌐 for macOS and use menu → **Use Right ⌥ inst
 | Do | Result |
 |---|---|
 | **Hold Fn**, speak, release | Text is pasted at your cursor |
-| **Tap Fn three times** | Hands-free mode — tap Fn once to stop (stops by itself after 1 minute) |
+| **Tap Fn three times** | Hands-free mode — tap Fn once to stop (stops by itself after 3 minutes) |
 | **Esc** while listening | Cancel |
 | Say "new line", "new paragraph", "bullet" | Exact layout |
 | Speak a list ("first… second…") | Numbered or bulleted list |
@@ -136,9 +136,11 @@ Mini/
 ├── dictate/                       🎙️ Mini Dictate — Swift, native macOS app
 │   ├── README.md
 │   ├── Sources/
-│   │   ├── DictateCore/           speech, formatting, names, AI + safety check, paste
+│   │   ├── DictateCore/           speech, formatting, names, AI + safety check, paste, meeting notes
 │   │   ├── MiniDictate/           menu-bar app: Fn key, pop-up, hands-free, open at login
-│   │   ├── dictatetest/           tests and accuracy measurement
+│   │   ├── DictateLMHelper/       isolated custom language-model compiler helper
+│   │   ├── ObjCGuard/             Objective-C exception guard for CoreAudio calls
+│   │   ├── dictatetest/           tests, benchmarks, and accuracy eval
 │   │   └── dictatecli/            transcribe a recording from the command line
 │   ├── eval/                      test sentences and results
 │   ├── Resources/                 Info.plist, entitlements
@@ -186,7 +188,7 @@ Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) and the [Code 
 - **Kernel-enforced limits** — Mini can't permanently delete, move or rename files, write outside
   Desktop/Documents/Downloads, use admin rights, change system settings, upload data, or read private folders
   (`.ssh`, Keychains, browser data). Deletes go to the Trash.
-- **Mini Dictate** listens only while you hold Fn (or after a triple-tap, max 1 minute) and never pastes into password
+- **Mini Dictate** listens only while you hold Fn (or after a triple-tap, max 3 minutes) and never pastes into password
   fields. The microphone starts the moment Fn goes down so your first words aren't cut off; if it was only a tap or an
   Fn shortcut, that audio is discarded at once. No audio is kept unless you switch on the optional test recordings
   (see [`docs/PRIVACY.md`](docs/PRIVACY.md)).

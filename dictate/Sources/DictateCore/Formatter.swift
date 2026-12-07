@@ -16,6 +16,32 @@ public enum Tone: String, Sendable {
             "dev.warp", "com.jetbrains", "dev.zed", "com.sublimetext", "co.posit", "com.mitchellh.ghostty"].contains(where: id.hasPrefix) { return .code }
         return .neutral
     }
+
+    private static let cliPrefixes = Set(["git", "cd", "ls", "npm", "pnpm", "yarn", "pip", "pip3", "python",
+                                          "python3", "swift", "swiftc", "cargo", "go", "docker", "kubectl",
+                                          "curl", "grep", "rg", "rm", "mv", "cp", "mkdir", "chmod", "cat", "ssh"])
+    private static let cliFlagRegex = try! NSRegularExpression(pattern: "(?:^|\\s)--?[A-Za-z][A-Za-z0-9-]*\\b")
+
+    /// Promotes `.code` app tone (Terminal / IDE) to `.neutral` when the utterance is clearly natural prose
+    /// (such as dictating an AI prompt) rather than a short shell command or code snippet.
+    public static func effective(for raw: String, appTone: Tone) -> Tone {
+        guard appTone == .code else { return appTone }
+        let cleaned = Rules.removeFillers(raw).trimmingCharacters(in: .whitespacesAndNewlines)
+        let words = cleaned.split(whereSeparator: { $0 == " " || $0 == "\n" })
+        guard words.count >= 8 else { return .code }
+        let lower = cleaned.lowercased()
+        if let first = words.first?.lowercased().trimmingCharacters(in: CharacterSet.punctuationCharacters),
+           cliPrefixes.contains(first) {
+            return .code
+        }
+        if lower.contains(" dash ") || cliFlagRegex.firstMatch(in: cleaned, range: NSRange(cleaned.startIndex..., in: cleaned)) != nil {
+            return .code
+        }
+        for sym in ["{", "}", "[", "]", ";", "=>", "::", "//", "~/", "./"] where lower.contains(sym) {
+            return .code
+        }
+        return .neutral
+    }
 }
 
 /// How aggressively the language model should clean up spoken text.
@@ -300,6 +326,62 @@ public enum Rules {
     }
 
     private static let fallbackSegRegex = try! NSRegularExpression(pattern: "[^.?!]+[.?!]?")
+
+    /// Deterministic <1 ms repair for spurious mid-clause periods caused by speaking pauses
+    /// ("separating the. Nodes" -> "separating the nodes", "add on. In" -> "add on in" when confirmed by N-best
+    /// alternatives/confidence) and trailing dangling conjunctions ("...accordingly and." -> "...accordingly.").
+    public static func fixPauseBoundaries(_ s: String, alternatives: [String] = [],
+                                          lowConfidence: [String] = [], vocabulary: [String] = []) -> String {
+        guard !s.isEmpty else { return s }
+        var out = s
+        let lowSet = Set(lowConfidence.map {
+            $0.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)).lowercased()
+        }.filter { !$0.isEmpty })
+        let altLines = alternatives.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+        let altJoined = altLines.joined(separator: "\n")
+        let capVocabLow = Set(vocabulary.filter { $0.first?.isUppercase == true }.map { $0.lowercased() })
+
+        // "a" only counts as an article when lowercase so labels like "Plan A. Next" are preserved.
+        let impossibleSentenceEnd: Set<String> = ["the", "an", "my", "your", "our", "their", "its", "into", "without"]
+        let pauseBridgeWords: Set<String> = [
+            "can", "could", "will", "would", "should", "is", "are", "was", "were",
+            "on", "in", "to", "of", "for", "with", "from", "that", "which"
+        ]
+        let rx = re("\\b([A-Za-z']+)\\.\\s+([A-Za-z][A-Za-z0-9'-]*)\\b", options: [])
+        for m in rx.matches(in: out, range: NSRange(out.startIndex..., in: out)).reversed() {
+            let prevRaw = (out as NSString).substring(with: m.range(at: 1))
+            let prev = prevRaw.lowercased()
+            let next = (out as NSString).substring(with: m.range(at: 2))
+            let nextLow = next.lowercased()
+            let shouldMergeDet = impossibleSentenceEnd.contains(prev) || prevRaw == "a"
+
+            var shouldMergePause = false
+            var restoreComma = false
+            if !shouldMergeDet && pauseBridgeWords.contains(prev) && (lowSet.contains(prev) || lowSet.contains(nextLow)) && !altLines.isEmpty {
+                let ep = NSRegularExpression.escapedPattern(for: prev)
+                let en = NSRegularExpression.escapedPattern(for: nextLow)
+                restoreComma = has(altJoined, "\\b\(ep),\\s*\(en)\\b")
+                let hasPairSpace = has(altJoined, "\\b\(ep)\\s+\(en)\\b")
+                let hasSegTrailComma = altLines.contains { has($0, "(?:^|\\b)\(ep),?$") }
+                shouldMergePause = restoreComma || hasPairSpace || hasSegTrailComma
+            }
+            guard shouldMergeDet || shouldMergePause else { continue }
+
+            let keepCap = (next == "I") || (next.uppercased() == next && next.count >= 2) || capVocabLow.contains(nextLow)
+            let repNext = keepCap ? next : (next.prefix(1).lowercased() + next.dropFirst())
+            let sep = restoreComma ? ", " : " "
+            let startLoc = m.range(at: 1).location + m.range(at: 1).length
+            let tailLen = m.range.location + m.range.length - startLoc
+            if let r = Range(NSRange(location: startLoc, length: tailLen), in: out) {
+                out.replaceSubrange(r, with: sep + repNext)
+            }
+        }
+
+        if out.split(separator: " ").count >= 7, lowSet.contains("and") {
+            out = sub(out, ",?\\s+and\\.$", ".")
+        }
+        return out
+    }
 
     /// Everything that is certain and fast. Returns nil for the list part if no explicit ordinal list was spoken.
     public static func apply(_ raw: String, tone: Tone,

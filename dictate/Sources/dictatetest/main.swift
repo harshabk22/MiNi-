@@ -571,6 +571,44 @@ print("— Step 2b: regex precompilation —")
 expectTrue("Step 2b: repeated Rules.apply calls stay deterministic with cached regexes",
            Rules.apply("um i think the the server is ready", tone: .neutral) == "I think the server is ready"
            && Rules.apply("um i think the the server is ready", tone: .neutral) == "I think the server is ready")
+
+// Conjunction guard, tech-noun product casing, alt rescue, typo recovery, pause boundary fixes, and Terminal prose tone
+expect("NameFixer Pass 1 never swallows 'and' into single-word 'frontend'",
+       NameFixer.apply("codebase of front and backend", names: ["frontend"], lowConfidence: ["front", "and"]).text,
+       "codebase of front and backend")
+expect("NameFixer Pass 2 capitalizes vocab product before tech cue while keeping ordinary 'mini date'",
+       NameFixer.apply("The flutter UI connects cleanly.", names: ["Flutter"]).text,
+       "The Flutter UI connects cleanly.")
+expect("NameFixer.rescueFromAlternatives resolves low-conf word through explicit replacement alt",
+       NameFixer.rescueFromAlternatives("see it from my guitar?",
+                                        alternatives: ["Gitub?"],
+                                        lowConfidence: ["guitar"],
+                                        names: ["GitHub"],
+                                        replacements: [Vocabulary.Replacement(wrong: "Gitub", right: "GitHub")]),
+       "see it from my GitHub?")
+expect("NameFixer.fixLowConfidenceTypo fixes pure single-edit non-word typo without suffix hallucinations",
+       NameFixer.fixLowConfidenceTypo("be shamless and how miscellane it is", lowConfidence: ["shamless", "miscellane"]),
+       "be shameless and how miscellane it is")
+expectTrue("Rules.fixPauseBoundaries repairs impossible sentence ends, alt-confirmed clause splits, and dangling 'and.' without substring or label false positives",
+           Rules.fixPauseBoundaries("without separating the. Nodes of the backend") == "without separating the nodes of the backend"
+           && Rules.fixPauseBoundaries("this is a. Bug here") == "this is a bug here"
+           && Rules.fixPauseBoundaries("Plan A. Next we ship.") == "Plan A. Next we ship."
+           && Rules.fixPauseBoundaries("Look in. More carefully", alternatives: ["within,"], lowConfidence: ["in"]) == "Look in. More carefully"
+           && Rules.fixPauseBoundaries("what you can. Do to get the best", alternatives: ["can,"], lowConfidence: ["can", "Do"]) == "what you can do to get the best"
+           && Rules.fixPauseBoundaries("clear with the latest things as of accordingly and.", lowConfidence: ["and"]) == "clear with the latest things as of accordingly.")
+expect("NameFixer.rescueFromAlternatives ignores 2-char short tokens against longer replacement phrases",
+       NameFixer.rescueFromAlternatives("do it now",
+                                        alternatives: ["docs"],
+                                        lowConfidence: ["do"],
+                                        names: [],
+                                        replacements: [Vocabulary.Replacement(wrong: "docs", right: "Docs")]),
+       "do it now")
+expectTrue("Tone.effective promotes natural prose in Terminal while preserving filler-prefixed CLI commands and flags",
+           Tone.effective(for: "So this prompt has been translating from this app so you can find mistakes.", appTone: .code) == .neutral
+           && Tone.effective(for: "So check -- why this broke after the deploy today", appTone: .code) == .neutral
+           && Tone.effective(for: "um git commit dash m first fix update", appTone: .code) == .code
+           && Tone.effective(for: "git commit -m fix tests for the latest branch", appTone: .code) == .code
+           && Tone.effective(for: "um git commit dash m first fix", appTone: .code) == .code)
 let prewarmedPrefixPrompt = AIFormatter.buildPrompt(
     text: "",
     style: .polish,
@@ -1383,7 +1421,7 @@ if args.contains("--live") {
 // MARK: - Regression eval: dictatetest --eval [--audio] [--ai] [--eval-dir <folder of .wav + .txt pairs>]
 
 /// Same streaming path as the microphone: audio fed to LiveRecognizer in 0.1 s chunks.
-func liveTranscribe(_ url: URL, vocab: [String]) async throws -> (text: String, releaseMs: Int) {
+func liveTranscribe(_ url: URL, vocab: [String]) async throws -> (text: String, alternatives: [String], lowConfidence: [String], releaseMs: Int) {
     let file = try AVAudioFile(forReading: url)
     let rec = LiveRecognizer()
     try await rec.start(vocab: vocab, useMicrophone: false)
@@ -1395,8 +1433,8 @@ func liveTranscribe(_ url: URL, vocab: [String]) async throws -> (text: String, 
         try await Task.sleep(nanoseconds: 20_000_000)
     }
     let t0 = Date()
-    let text = await rec.stop()
-    return (text, Int(Date().timeIntervalSince(t0) * 1000))
+    let meta = await rec.stopWithMetadata()
+    return (meta.text, meta.alternatives, meta.lowConfidence, Int(Date().timeIntervalSince(t0) * 1000))
 }
 
 struct Score {
@@ -1454,7 +1492,7 @@ if args.contains("--eval") {
             speechWER += Eval.wer(reference: it.spoken, hypothesis: heard.text)
             release += heard.releaseMs
             let r = await DictateFormatter.format(heard.text, tone: .neutral, style: style, useAI: useAI, vocabulary: names,
-                                                  replacements: reps)
+                                                  replacements: reps, alternatives: heard.alternatives, lowConfidence: heard.lowConfidence)
             rewriteChange += heard.text.isEmpty ? 0 : min(1, Eval.wer(reference: heard.text, hypothesis: r.text))
             s.add(r, it.want)
             if verbose { print("   heard: \(heard.text)") }

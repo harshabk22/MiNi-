@@ -319,16 +319,25 @@ public enum DictateFormatter {
     /// Deterministic pre-AI rule cleanup; skips greedy pre-AI ordinalList splitting on polish narratives when AI runs.
     public static func prepareRuledInput(_ raw: String, tone: Tone, style: FormatStyle, useAI: Bool,
                                          vocabulary: [String] = [], replacements: [Vocabulary.Replacement] = [],
-                                         snippets: [Vocabulary.Snippet] = [], lowConfidence: [String] = []) -> String {
+                                         snippets: [Vocabulary.Snippet] = [], lowConfidence: [String] = [],
+                                         alternatives: [String] = []) -> String {
         let trimmedFillers = Rules.removeFillers(raw)
         if let snippet = Rules.matchSnippet(trimmedFillers, snippets: snippets) {
             return snippet
         }
+        let pausePre = tone == .code ? raw
+            : Rules.fixPauseBoundaries(raw, alternatives: alternatives, lowConfidence: lowConfidence, vocabulary: vocabulary)
+        let altRescued = NameFixer.rescueFromAlternatives(pausePre, alternatives: alternatives, lowConfidence: lowConfidence,
+                                                          names: vocabulary, replacements: replacements)
+        let typoFixed = tone == .code ? altRescued
+            : NameFixer.fixLowConfidenceTypo(altRescued, lowConfidence: lowConfidence, vocabulary: vocabulary)
         // Apply explicit user `wrong -> right` rules first so only actually rewritten targets are protected from NameFixer.
-        let (explicitReplaced, protectedTargets) = Rules.applyReplacementsWithProtected(raw, replacements: replacements)
+        let (explicitReplaced, protectedTargets) = Rules.applyReplacementsWithProtected(typoFixed, replacements: replacements)
         let named = NameFixer.apply(explicitReplaced, names: vocabulary, excluding: protectedTargets, lowConfidence: lowConfidence)
         let allowOrdinalList = !(style == .polish && useAI)
-        return Rules.apply(named.text, tone: tone, replacements: replacements, snippets: [], allowOrdinalList: allowOrdinalList)
+        let applied = Rules.apply(named.text, tone: tone, replacements: replacements, snippets: [], allowOrdinalList: allowOrdinalList)
+        return tone == .code ? applied
+            : Rules.fixPauseBoundaries(applied, alternatives: alternatives, lowConfidence: lowConfidence, vocabulary: vocabulary)
     }
 
     /// 3-tier lossless split for dictations over `maxWords` (paragraphs -> sentences -> word slices).
@@ -481,7 +490,7 @@ public enum DictateFormatter {
         let aiActive = useAI && AIFormatter.shared.isAvailable
         let ruled = prepareRuledInput(raw, tone: tone, style: style, useAI: aiActive,
                                       vocabulary: vocabulary, replacements: replacements,
-                                      snippets: [], lowConfidence: lowConfidence)
+                                      snippets: [], lowConfidence: lowConfidence, alternatives: alternatives)
         // A list already made by the rules is final; the AI only handles what the rules can't (or polish mode).
         let skipRulesList = style == .literal && ruled.contains("\n1. ")
         guard useAI, !skipRulesList, Rules.needsAI(ruled, tone: tone, style: style) else {

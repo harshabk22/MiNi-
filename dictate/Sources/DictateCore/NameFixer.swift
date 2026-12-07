@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 /// Fixes names the speech model mis-hears, using YOUR list (vocabulary.txt + names from Mini's memory).
@@ -31,9 +32,11 @@ public enum NameFixer {
         return out
     }
 
-    static func similarity(_ a: String, _ b: String) -> Double {
+    /// Character-level Levenshtein edit distance (case-insensitive).
+    static func charEditDistance(_ a: String, _ b: String) -> Int {
         let a = Array(a.lowercased()), b = Array(b.lowercased())
-        if a.isEmpty || b.isEmpty { return 0 }
+        if a.isEmpty { return b.count }
+        if b.isEmpty { return a.count }
         var row = Array(0...b.count)
         for i in 1...a.count {
             var prev = row[0]; row[0] = i
@@ -43,7 +46,22 @@ public enum NameFixer {
                 prev = cur
             }
         }
-        return 1 - Double(row[b.count]) / Double(max(a.count, b.count))
+        return row[b.count]
+    }
+
+    static func similarity(_ a: String, _ b: String) -> Double {
+        let maxLen = max(a.count, b.count)
+        guard !a.isEmpty, !b.isEmpty, maxLen > 0 else { return 0 }
+        return 1 - Double(charEditDistance(a, b)) / Double(maxLen)
+    }
+
+    private static let spellLock = NSLock()
+
+    private static func isValidEnglishSpelling(_ word: String) -> Bool {
+        if isEnglishWord(word) { return true }
+        return spellLock.withLock {
+            NSSpellChecker.shared.checkSpelling(of: word, startingAt: 0).location == NSNotFound
+        }
     }
 
     /// Modern/common lowercase English words omitted from macOS's /usr/share/dict/words (e.g., "mini", "app", "email").
@@ -72,6 +90,19 @@ public enum NameFixer {
     }
 
     private static let tokenRegex = try! NSRegularExpression(pattern: "\\b[A-Za-z][A-Za-z'-]*\\b")
+    private static let rescueWordRegex = try! NSRegularExpression(pattern: "\\b([A-Za-z][A-Za-z0-9'-]*)\\b")
+    private static let typoWordRegex = try! NSRegularExpression(pattern: "\\b([a-z]{6,})\\b")
+    private static let pass1FunctionWords: Set<String> = [
+        "and", "or", "but", "in", "on", "at", "to", "of", "for", "with", "by", "from", "the", "a", "an"
+    ]
+    private static let techCueFollowers: Set<String> = [
+        "ui", "ux", "sdk", "cli", "api", "apis", "app", "apps", "code", "framework", "widget", "widgets", "screen"
+    ]
+
+    private static func normalizeLowConfidenceSet(_ tokens: [String], minLength: Int = 1) -> Set<String> {
+        let trim = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
+        return Set(tokens.map { $0.trimmingCharacters(in: trim).lowercased() }.filter { $0.count >= minLength })
+    }
 
     private static func hasPartialSuffixMismatch(windowSubs: [String], entrySubs: [String]) -> Bool {
         guard windowSubs.count == entrySubs.count else { return false }
@@ -123,7 +154,7 @@ public enum NameFixer {
             let parts = low.split(whereSeparator: { !$0.isLetter && $0 != "-" }).map(String.init)
             return parts.count > 1 ? [low] + parts : [low]
         })
-        let lowConfidenceSet = Set(lowConfidence.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
+        let lowConfidenceSet = normalizeLowConfidenceSet(lowConfidence)
 
         func isProtected(_ tok: WordToken) -> Bool {
             protectedLower.contains(tok.lower) || tok.subTokens.contains { protectedLower.contains($0) }
@@ -184,6 +215,8 @@ public enum NameFixer {
 
                     // Condition (3): exact case-insensitive, non-English token, or low-confidence token.
                     let isExact = wCompact == vCompact
+                    // Never swallow a function word like "and" into a single-word vocab entry ("front and" -> "frontend").
+                    if len > 1 && !isCompoundEntry && !isExact && win.contains(where: { pass1FunctionWords.contains($0.lower) }) { continue }
                     let hasNonEnglish = win.contains { tok in tok.subTokens.contains { !isEnglishWord($0) } }
                     let hasLowConf = win.contains { tok in
                         lowConfidenceSet.contains(tok.lower) || tok.subTokens.contains { lowConfidenceSet.contains($0) }
@@ -224,7 +257,11 @@ public enum NameFixer {
                 guard !claimed.contains(idx), tok.text.count >= 3, !isProtected(tok) else { continue }
                 if tok.text.contains("'") && !singleNames.contains(where: { $0.contains("'") }) { continue }
                 if let exact = singleNames.first(where: { $0.caseInsensitiveCompare(tok.text) == .orderedSame }) {
-                    if exact != tok.text && !isEnglishWord(tok.lower) && (exact.first?.isUppercase == true || tok.text.first?.isLowercase == true) {
+                    let isTechProductPhrase = exact.first?.isUppercase == true && tok.text.first?.isLowercase == true
+                        && idx + 1 < tokens.count && !sentenceBreakBefore[idx + 1]
+                        && techCueFollowers.contains(tokens[idx + 1].lower)
+                    if exact != tok.text && (!isEnglishWord(tok.lower) || isTechProductPhrase)
+                        && (exact.first?.isUppercase == true || tok.text.first?.isLowercase == true) {
                         edits.append((tok.range, exact, nil))
                     }
                     continue
@@ -248,5 +285,76 @@ public enum NameFixer {
         }
         let changes = edits.sorted { $0.range.location < $1.range.location }.compactMap(\.change)
         return (out, changes)
+    }
+
+    /// Rescues a low-confidence primary word when an N-best speech alternative maps directly through an explicit
+    /// `wrong -> right` replacement (e.g. `"guitar?"` with alt `"Gitub?"` + `Gitub -> GitHub`) or non-word vocab match.
+    public static func rescueFromAlternatives(_ text: String, alternatives: [String], lowConfidence: [String],
+                                              names vocabulary: [String], replacements: [Vocabulary.Replacement] = []) -> String {
+        guard !lowConfidence.isEmpty, !alternatives.isEmpty, (!replacements.isEmpty || !vocabulary.isEmpty) else { return text }
+        let lowSet = normalizeLowConfidenceSet(lowConfidence, minLength: 3)
+        guard !lowSet.isEmpty else { return text }
+
+        let altTokens = Set(alternatives.flatMap { $0.components(separatedBy: CharacterSet.whitespacesAndNewlines) }
+            .map { $0.trimmingCharacters(in: CharacterSet.punctuationCharacters) }
+            .filter { $0.count >= 3 })
+        var explicitTargets: [(alt: String, resolved: String)] = []
+        var nonWordTargets: [(alt: String, resolved: String)] = []
+        for at in altTokens {
+            let lowA = at.lowercased()
+            if let rep = replacements.first(where: { $0.wrong.lowercased() == lowA }) {
+                explicitTargets.append((at, rep.right))
+            } else if !vocabulary.isEmpty {
+                let nf = apply(at, names: vocabulary, lowConfidence: [at]).text
+                if nf != at { nonWordTargets.append((at, nf)) }
+            }
+        }
+        guard !explicitTargets.isEmpty || !nonWordTargets.isEmpty else { return text }
+
+        var out = text
+        for m in rescueWordRegex.matches(in: out, range: NSRange(out.startIndex..., in: out)).reversed() {
+            let tok = (out as NSString).substring(with: m.range(at: 1))
+            let tokLow = tok.lowercased()
+            guard tokLow.count >= 3, lowSet.contains(tokLow) else { continue }
+            let pool = isValidEnglishSpelling(tok) ? explicitTargets : (explicitTargets + nonWordTargets)
+            for cand in pool {
+                let rLow = cand.resolved.lowercased()
+                if rLow == tokLow { continue }
+                let sameLead = tokLow.first == cand.alt.lowercased().first || tokLow.first == rLow.first
+                let maxDist = min(3, max(1, (min(tokLow.count, cand.alt.count) + 1) / 2))
+                let dist = min(charEditDistance(tokLow, cand.alt), charEditDistance(tokLow, rLow))
+                if sameLead && dist <= maxDist, let r = Range(m.range(at: 1), in: out) {
+                    out.replaceSubrange(r, with: cand.resolved)
+                    break
+                }
+            }
+        }
+        return out
+    }
+
+    /// Fixes clear single-character missing-letter typos on low-confidence >=6-letter non-words (e.g. `"shamless" -> "shameless"`)
+    /// without touching vocabulary terms or morphological suffix shifts (`"miscellane"` stays untouched rather than `"miscellany"`).
+    public static func fixLowConfidenceTypo(_ text: String, lowConfidence: [String], vocabulary: [String] = []) -> String {
+        let lowSet = normalizeLowConfidenceSet(lowConfidence, minLength: 6)
+        guard !lowSet.isEmpty else { return text }
+        let vocabLow = Set(vocabulary.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() })
+        var out = text
+        for m in typoWordRegex.matches(in: out, range: NSRange(out.startIndex..., in: out)).reversed() {
+            let tok = (out as NSString).substring(with: m.range(at: 1))
+            guard lowSet.contains(tok), !vocabLow.contains(tok), !isEnglishWord(tok) else { continue }
+            let guess: String? = spellLock.withLock {
+                let miss = NSSpellChecker.shared.checkSpelling(of: tok, startingAt: 0)
+                guard miss.location != NSNotFound else { return nil }
+                return NSSpellChecker.shared.guesses(forWordRange: miss, in: tok, language: "en_US", inSpellDocumentWithTag: 0)?.first
+            }
+            guard let g = guess, !g.contains(" "), !g.contains("-") else { continue }
+            let gLow = g.lowercased()
+            guard gLow.prefix(3) == tok.prefix(3),
+                  !(gLow.hasSuffix("y") && !tok.hasSuffix("y")),
+                  charEditDistance(tok, gLow) == 1,
+                  let r = Range(m.range(at: 1), in: out) else { continue }
+            out.replaceSubrange(r, with: g)
+        }
+        return out
     }
 }

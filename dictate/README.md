@@ -23,7 +23,7 @@ Run `scripts/create-signing-cert.sh` once to avoid that.
 | Do | Result |
 |---|---|
 | Hold Fn, speak, release | Push-to-talk |
-| Tap Fn ×3 | Hands-free; tap Fn to stop (auto-stops after 1 minute) |
+| Tap Fn ×3 | Hands-free; tap Fn to stop (auto-stops after 3 minutes) |
 | Esc while listening | Cancel |
 | Say "new line", "new paragraph", "bullet" | Exact layout |
 | ⌃⌘V | Paste the last dictation again |
@@ -38,14 +38,16 @@ about 1 in 12 of your words.
 ## Source
 | Path | What |
 |---|---|
-| `Sources/DictateCore/Recognizer.swift` | Microphone → Apple SpeechAnalyzer (live, on-device) |
-| `Sources/DictateCore/NameFixer.swift` | Fixes misheard names that sound like ones in your list |
-| `Sources/DictateCore/Formatter.swift` | Rules: fillers, spoken commands, self-corrections, lists, tone per app |
-| `Sources/DictateCore/AIFormatter.swift` | Apple on-device AI pass + faithfulness check (never drops/invents words) |
-| `Sources/DictateCore/FocusProbe.swift` · `Paster.swift` | Where the cursor is · paste with clipboard restore |
+| `Sources/DictateCore/Recognizer.swift` · `AudioDevices.swift` | Audio device routing → Apple SpeechAnalyzer (live, on-device) |
+| `Sources/DictateCore/NameFixer.swift` | Fixes misheard names/typos using your list + N-best alternatives |
+| `Sources/DictateCore/Formatter.swift` | Rules: fillers, commands, corrections, pause boundaries, lists, per-app tone |
+| `Sources/DictateCore/AIFormatter.swift` | Rules + optional Apple on-device AI pass (`FactGuard` / `Faithfulness`) |
+| `Sources/DictateCore/FocusProbe.swift` · `Paster.swift` | Focused element probe · paste + clipboard restore · `HistoryStore` / `Delivery` / `KeyPolicy` |
 | `Sources/DictateCore/Vocabulary.swift` | Your names list + names from Mini's memory |
-| `Sources/MiniDictate/` | The app: Fn key watcher, pop-up, hands-free mode, menu |
-| `Sources/dictatetest`, `Sources/dictatecli` | Tests · transcribe a recording from the command line |
+| `Sources/DictateCore/CallDetector.swift` · `MeetingRecorder.swift` | Call detection + two-track mic/system audio capture |
+| `Sources/DictateCore/MeetingTranscriber.swift` · `SpeakerClusterer.swift` · `MeetingSummarizer.swift` | Meeting transcription, Accelerate speaker clustering, and Markdown notes |
+| `Sources/MiniDictate/` · `Sources/DictateLMHelper/` · `Sources/ObjCGuard/` | Menu-bar app (Fn watcher, HUD) · isolated LM helper · Objective-C audio guard |
+| `Sources/dictatetest`, `Sources/dictatecli`, `Eval.swift` | Tests, `--eval` / `--bench` scoring · file transcription CLI |
 | `scripts/create-signing-cert.sh` | Optional: keeps permissions across rebuilds |
 
 ## Test

@@ -18,7 +18,7 @@
 - Read private folders: .ssh, Keychains, browser data, Mail, Messages, shell history.
 
 ## Mini Dictate
-- Listens only while you hold Fn or after you triple-tap it (red indicator), and stops after 1 minute at most.
+- Listens only while you hold Fn or after you triple-tap it (red indicator), and stops after 3 minutes at most (default `180 s`, up to `600 s`).
   The microphone starts the instant Fn goes down so your first words aren't cut off; if it was only a tap or an
   Fn shortcut, that audio is discarded immediately and never transcribed or stored.
 - Never pastes into password fields. Restores your clipboard after pasting (unless you copied something new meanwhile),

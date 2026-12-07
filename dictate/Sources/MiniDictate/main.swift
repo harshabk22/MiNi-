@@ -756,10 +756,11 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
                 }
                 return
             }
-            let rawResult = await DictateFormatter.format(raw, tone: tone, style: style, useAI: ai, vocabulary: vocab,
+            let effectiveTone = Tone.effective(for: raw, appTone: tone)
+            let rawResult = await DictateFormatter.format(raw, tone: effectiveTone, style: style, useAI: ai, vocabulary: vocab,
                                                           replacements: reps, snippets: snips, alternatives: heardRes.alternatives,
                                                           cursorContext: ctx, lowConfidence: heardRes.lowConfidence)
-            let finalText = tone == .code ? rawResult.text
+            let finalText = effectiveTone == .code ? rawResult.text
                 : DictateFormatter.continuationAdjust(rawResult.text, beforeCursor: ctx?.beforeCursor, vocabulary: vocab)
             await self.deliver(rawResult.withText(finalText), heard: raw, to: app, savedFocus: savedFocus, seq: mySeq, startedAt: runStartedAt)
         }

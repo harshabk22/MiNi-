@@ -32,13 +32,12 @@ sentence by sentence. Press Enter to interrupt.
 
 ```
 Fn (hardware HID watcher) ─► mic ─► Apple SpeechAnalyzer (on-device, + your names as hints)
-   ─► NameFixer (sounds-alike names from your list) ─► Rules (fillers, commands, corrections, lists)
-   ─► Apple on-device AI when the text needs it (run-ons, lists, corrections, spoken numbers; few-shot prompt + your names)
-   ─► Faithfulness check (keeps ≥85% of words in order, adds ≤15%; numbers as digits, applied self-corrections and
-      one-for-one grammar fixes allowed; numbers, names and negations must never change; nothing invented)
+   ─► Rules & NameFixer (pause boundaries, N-best alt rescue, fillers, commands, corrections, lists, Tone.effective)
+   ─► Optional Apple on-device AI (when Smart formatting is enabled; guarded by FactGuard / Faithfulness)
    ─► paste at the cursor (⌘V, clipboard restored) — never into password fields
 ```
-- Hold Fn = push-to-talk; tap Fn ×3 = hands-free (tap Fn to stop, 60 s limit).
+- Hold Fn = push-to-talk; tap Fn ×3 = hands-free (tap Fn to stop, 3 min / 180 s default limit, configurable 30–600 s).
+- **Meeting Notes** (`CallDetector`, `MeetingRecorder`, `MeetingTranscriber`, `SpeakerClusterer`, `MeetingSummarizer`): optional two-track call/room capture, echo-bleed gate + Accelerate cosine speaker clustering, and structured Markdown summaries written locally.
 - Menu-bar only (`LSUIElement`). Opens at login via `SMAppService`. Opening it again while it runs shows a "running" note.
 - Pastes wherever the cursor is, except password fields and clearly non-text spots; "Pasted · Copy" fallback.
 - macOS's automatic Escape on 🌐 is ignored; Fn + another key stays a normal shortcut.
@@ -53,5 +52,5 @@ Fn (hardware HID watcher) ─► mic ─► Apple SpeechAnalyzer (on-device, + y
   "Pasted", restores your clipboard after 1.5 s only if you haven't copied something new, and says so when
   Accessibility is off instead of failing silently.
 - Speech uses live partials for the preview and full-accuracy finals (no `fastResults`); segments are joined with a space.
-- Speed: ~0.1–0.4 s speech→text; rules < 1 ms; AI pass ~0.7–1.5 s when used.
+- Speed: ~180 ms key-release → text on real recordings; rules < 1 ms (`0.78 ms` p50); AI pass ~0.5–1.5 s when enabled.
 - Quality is measured with `dictatetest --eval` (see `dictate/eval/BASELINE.md`).
