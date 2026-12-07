@@ -437,6 +437,24 @@ expect("stoppedLog records counts and ms without words",
        stoppedLine,
        "stopped: heard 12 words · finalize 84 ms · release-to-transcript 86 ms")
 print("— focus repair —")
+// Chrome bug: page text boxes hidden from Accessibility, so the only box found was the address bar, and the
+// dictation was pasted into the URL. Never move the cursor out of web content, and never in a browser.
+expectTrue("browsers are recognised (Chrome, Canary, Safari, Arc, Brave, Edge, Firefox); other apps are not",
+           ["com.google.Chrome", "com.google.Chrome.canary", "com.apple.Safari", "company.thebrowser.Browser",
+            "com.brave.Browser", "com.microsoft.edgemac", "org.mozilla.firefox"].allSatisfy { FocusProbe.isWebBrowser(bundleID: $0) }
+           && !["net.whatsapp.WhatsApp", "com.apple.TextEdit", "com.tinyspeck.slackmacgap", "com.apple.mail", nil]
+               .contains { FocusProbe.isWebBrowser(bundleID: $0) })
+let addressBar = FocusProbe.TextBoxCandidate(inWebArea: false), pageBox = FocusProbe.TextBoxCandidate(inWebArea: true)
+expectTrue("a window with web content never gets the cursor moved to a box outside it (the address bar)",
+           FocusProbe.pickSingleTextBox([addressBar], sawWebArea: true) == nil)
+expectTrue("…but its one page text box still can, even next to an address bar",
+           FocusProbe.pickSingleTextBox([addressBar, pageBox], sawWebArea: true) == 1)
+expectTrue("two page text boxes: no guessing",
+           FocusProbe.pickSingleTextBox([pageBox, addressBar, pageBox], sawWebArea: true) == nil)
+expectTrue("native app with one text box (WhatsApp chat) keeps the repair; two boxes still means no guessing",
+           FocusProbe.pickSingleTextBox([addressBar], sawWebArea: false) == 0
+           && FocusProbe.pickSingleTextBox([addressBar, addressBar], sawWebArea: false) == nil
+           && FocusProbe.pickSingleTextBox([], sawWebArea: false) == nil)
 expectTrue("message box counts as a text box", FocusProbe.isTextBox(role: "AXTextArea", subrole: "", valueSettable: true))
 expectTrue("search fields, password fields and groups don't", !FocusProbe.isTextBox(role: "AXSearchField", subrole: "", valueSettable: true)
            && !FocusProbe.isTextBox(role: "AXTextField", subrole: "AXSecureTextField", valueSettable: true)

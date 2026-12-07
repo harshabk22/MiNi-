@@ -129,22 +129,52 @@ public enum FocusProbe {
         return valueSettable
     }
 
+    /// Web browsers. Their page text boxes are often hidden from Accessibility, so the only text box a window search
+    /// finds is the browser's own address bar. Keyboard focus is still in the page, so ⌘V must go there untouched.
+    static let browserBundlePrefixes = [
+        "com.google.chrome", "org.chromium.", "com.brave.browser", "com.microsoft.edgemac", "com.vivaldi.",
+        "com.operasoftware.", "company.thebrowser.", "com.apple.safari", "org.mozilla.", "com.kagi.kagimacos",
+        "ai.perplexity.comet", "app.zen-browser.", "org.torproject.",
+    ]
+
+    public static func isWebBrowser(bundleID: String?) -> Bool {
+        guard let id = bundleID?.lowercased(), !id.isEmpty else { return false }
+        return browserBundlePrefixes.contains { id.hasPrefix($0) }
+    }
+
+    /// A text box found by the window search, and whether it sits inside web content (an AXWebArea).
+    public struct TextBoxCandidate {
+        public let inWebArea: Bool
+        public init(inWebArea: Bool) { self.inWebArea = inWebArea }
+    }
+
+    /// Which found text box (index) may receive the cursor, or nil to leave focus alone (no guessing).
+    /// When the window has web content, only boxes inside it count: a box outside it is app chrome (an address or
+    /// search bar), never where the user was typing. Exactly one eligible box, or nothing.
+    public static func pickSingleTextBox(_ boxes: [TextBoxCandidate], sawWebArea: Bool) -> Int? {
+        let eligible = boxes.indices.filter { !sawWebArea || boxes[$0].inWebArea }
+        return eligible.count == 1 ? eligible[0] : nil
+    }
+
     /// When the app's focus is on a container (WhatsApp after clicking a chat), find the one text box in it — or else
     /// in the focused window — and put the cursor there. Returns false if there is none or more than one (no guessing).
+    /// Never in web browsers, and never onto a box outside a window's web content (see pickSingleTextBox).
     /// Bounded: at most 600 elements and 0.4 s in total, so a huge or frozen window can't stall dictation.
     public static func focusSingleTextBox(in app: NSRunningApplication?) -> Bool {
-        let pid = app?.processIdentifier ?? NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+        let target = app ?? NSWorkspace.shared.frontmostApplication
+        guard !isWebBrowser(bundleID: target?.bundleIdentifier) else { return false }
+        let pid = target?.processIdentifier ?? 0
         let appElement = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(appElement, 0.25)
         var roots: [AXUIElement] = []
         if let f = element(appElement, kAXFocusedUIElementAttribute) { roots.append(f) }
         if let w = element(appElement, kAXFocusedWindowAttribute) { roots.append(w) }
         for root in roots {
-            let boxes = textBoxes(under: root, limit: 600)
-            if boxes.count == 1 {
-                return AXUIElementSetAttributeValue(boxes[0], kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
+            let scan = textBoxes(under: root, limit: 600)
+            if let i = pickSingleTextBox(scan.boxes.map { TextBoxCandidate(inWebArea: $0.inWebArea) }, sawWebArea: scan.sawWebArea) {
+                return AXUIElementSetAttributeValue(scan.boxes[i].element, kAXFocusedAttribute as CFString, kCFBooleanTrue) == .success
             }
-            if boxes.count > 1 { return false }   // several boxes: the user must pick one
+            if !scan.boxes.isEmpty { return false }   // several boxes, or only app chrome: the user must pick one
         }
         return false
     }
@@ -324,26 +354,33 @@ public enum FocusProbe {
         }
     }
 
-    static func textBoxes(under root: AXUIElement, limit: Int) -> [AXUIElement] {
-        var queue = [root], found: [AXUIElement] = [], seen = 0
+    /// Text boxes under `root` (breadth-first), each marked if it sits inside web content, and whether any web content
+    /// (AXWebArea) was seen. Stops early once the answer can only be "more than one" (see pickSingleTextBox).
+    static func textBoxes(under root: AXUIElement, limit: Int)
+        -> (boxes: [(element: AXUIElement, inWebArea: Bool)], sawWebArea: Bool) {
+        var queue: [(AXUIElement, Bool)] = [(root, false)], found: [(element: AXUIElement, inWebArea: Bool)] = []
+        var seen = 0, sawWebArea = false
         let deadline = Date().addingTimeInterval(0.4)          // never hold up a paste for long
         while !queue.isEmpty, seen < limit, Date() < deadline {
-            let el = queue.removeFirst(); seen += 1
+            let (el, insideWeb) = queue.removeFirst(); seen += 1
             AXUIElementSetMessagingTimeout(el, 0.25)          // per element: the default is 6 s per call
+            let role = string(el, kAXRoleAttribute) ?? ""
             var settable: DarwinBoolean = false
             AXUIElementIsAttributeSettable(el, kAXValueAttribute as CFString, &settable)
-            if isTextBox(role: string(el, kAXRoleAttribute) ?? "", subrole: string(el, kAXSubroleAttribute) ?? "",
-                         valueSettable: settable.boolValue) {
-                found.append(el)
-                if found.count > 1 { break }
+            if isTextBox(role: role, subrole: string(el, kAXSubroleAttribute) ?? "", valueSettable: settable.boolValue) {
+                found.append((el, insideWeb))
+                // Already ambiguous whatever comes next: two boxes in web content, or two with no web content seen.
+                if found.filter(\.inWebArea).count > 1 || (!sawWebArea && found.count > 1) { break }
                 continue
             }
+            let isWeb = role == "AXWebArea"
+            if isWeb { sawWebArea = true }
             var kids: CFTypeRef?
             if AXUIElementCopyAttributeValue(el, kAXChildrenAttribute as CFString, &kids) == .success, let arr = kids as? [AXUIElement] {
-                queue.append(contentsOf: arr)
+                queue.append(contentsOf: arr.map { ($0, insideWeb || isWeb) })
             }
         }
-        return found
+        return (found, sawWebArea)
     }
 
     /// Extract up to `maxChars` strictly before `locationUtf16` (returns nil when empty or at position 0).
