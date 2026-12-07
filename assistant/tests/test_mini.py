@@ -404,22 +404,29 @@ class Loop(unittest.TestCase):
     """The agent loop with a scripted fake model: finish gate, rescue, step limit, crash protection."""
     def run_chat(self, replies, stdin):
         it = iter(replies)
+        real_stream = mini.stream
+        real_build = mini.build_prompt
+        real_get = mini.httpx.get
+        real_stdin = sys.stdin
         mini.stream = lambda prompt, think: next(it, "(test: no more scripted replies)")
         seen = {}
-        real = mini.build_prompt
         def spy(h, think, core=()):
             if h:                      # the context bar also builds an empty prompt; only record real turns
                 seen["h"] = h
-            return real(h, think, core)
+            return real_build(h, think, core)
         mini.build_prompt = spy
         builtins.input = REAL_INPUT          # the chat reads typed lines (and approvals) from stdin
-        real_get = mini.httpx.get                # offline: pretend Ollama is running (the model itself is faked)
         mini.httpx.get = lambda url, *a, **k: real_get(url, *a, **k) if "11434" not in url else None
         sys.stdin = io.StringIO(stdin)
-        with Quiet() as out:
-            mini.main()
-        mini.build_prompt = real
-        mini.httpx.get = real_get
+        try:
+            with Quiet() as out:
+                mini.main()
+        finally:
+            mini.stream = real_stream
+            mini.build_prompt = real_build
+            mini.httpx.get = real_get
+            sys.stdin = real_stdin
+            builtins.input = REAL_INPUT
         return out.getvalue(), seen.get("h", [])
 
     def test_finish_gate(self):
@@ -466,6 +473,39 @@ class Loop(unittest.TestCase):
         finally:
             mini.call_tool = real
         self.assertEqual(calls["n"], 1); self.assertIn("Refused", last)
+
+    def test_auto_web_search_tracked_by_repetition_breaker(self):
+        searches = {"n": 0}
+        real = mini.call_tool
+        mini.call_tool = lambda n, a: (searches.__setitem__("n", searches["n"] + 1), "search result")[1]
+        try:
+            out, _ = self.run_chat([
+                "I'm not sure what that is.",
+                '<function name="web_search"><param name="query">foobar</param></function>',
+                "Here is what I found."
+            ], "what is foobar?\n/exit\n")
+        finally:
+            mini.call_tool = real
+        self.assertEqual(searches["n"], 1)
+        self.assertIn("repeated", out)
+
+    def test_stream_think_with_inline_tool_call(self):
+        class FakeResp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def iter_lines(self):
+                return iter([
+                    mini.json.dumps({"response": "reasoning</think>Checking.<function name=\"system_info\"></function>", "done": True})
+                ])
+        real_stream = mini.httpx.stream
+        mini.httpx.stream = lambda *a, **k: FakeResp()
+        try:
+            with Quiet() as out:
+                res = mini.stream("prompt", True)
+        finally:
+            mini.httpx.stream = real_stream
+        self.assertIn("Checking.", out.getvalue())
+        self.assertIn('<function name="system_info">', res)
 
 
 def live():

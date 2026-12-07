@@ -670,6 +670,10 @@ public final class LiveRecognizer: @unchecked Sendable {
 
     public init() {}
 
+    deinit {
+        if let configObserver { NotificationCenter.default.removeObserver(configObserver) }
+    }
+
     /// Starts listening right away without blocking the main thread. Serialized with detach() on audioQueue so a quick
     /// release can never leave the microphone running.
     public func begin(vocab: [String], useMicrophone: Bool = true) throws {

@@ -673,7 +673,7 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
     }
 
     func cancelRecording() {
-        recording = false; handsFree = false; countdown?.invalidate()
+        recording = false; handsFree = false; countdown?.invalidate(); countdown = nil
         meetingRecorder.setPausedForDictation(false)
         dictationSeq &+= 1
         pendingApp = nil; pendingFocusElement = nil; savedFocusElement = nil
@@ -723,7 +723,7 @@ final class DictateController: NSObject, NSApplicationDelegate, NSMenuDelegate, 
 
     func finishRecording() {
         guard recording else { return }
-        recording = false; handsFree = false; countdown?.invalidate()
+        recording = false; handsFree = false; countdown?.invalidate(); countdown = nil
         meetingRecorder.setPausedForDictation(false)
         hud.showWorking()
         let mySeq = dictationSeq

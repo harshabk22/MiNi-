@@ -1708,7 +1708,6 @@ def stream(prompt: str, think: bool) -> str:
             if in_think and "</think>" in full:
                 print(full[shown:full.index("</think>")] + RESET + "\n", end="", flush=True)
                 shown, in_think = full.index("</think>") + len("</think>"), False
-                continue
             cut = full.find("<function")
             safe = len(full) - 9 if cut == -1 else cut      # hold back a few chars that might start "<function"
             if safe > shown:
@@ -2176,7 +2175,7 @@ def main():
                     query = re.sub(r"^(what|who)\s+(is|are|was|were)\s+|[?!.]+$", "", raw.strip(), flags=re.I) or raw
                     history.append({"role": "assistant", "content":
                                     f'<function name="web_search"><param name="query">{query}</param></function>'})
-                    history.append({"role": "tool", "content": call_tool("web_search", {"query": query})})
+                    history.append({"role": "tool", "content": guarded_call("web_search", {"query": query}, seen)})
                     print(f"{BOLD}mini ›{RESET} ", end="", flush=True)
                     continue
                 if any(n == "web_search" for n, _ in calls):
